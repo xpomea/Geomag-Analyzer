@@ -20,6 +20,7 @@ from geomag_ml.core_bridge import (
     import_etl_parsers,
     import_mlt,
     import_polarization,
+    import_qc,
     import_spectral,
     is_backend_available,
 )
@@ -65,6 +66,7 @@ def test_core_bridge_imports_and_math() -> None:
     pol = import_polarization()
     analytic = import_analytic()
     xwt = import_cross_wavelet()
+    qc = import_qc()
     etl = import_etl_parsers()
     ballistic = import_ballistic_shift()
 
@@ -81,8 +83,19 @@ def test_core_bridge_imports_and_math() -> None:
     assert callable(pol.stokes_from_spectral_matrix_2d)
     assert callable(analytic.find_valid_subsegments)
     assert callable(xwt.morlet_cwt_single)
+    assert qc.QC_VERSION == "1.0.0"
+    assert callable(qc.run_network_qc)
+    assert callable(qc.despike_station_network_chunked)
+    assert callable(qc.detect_instrumental_plateaus)
+    assert callable(qc.detect_flatlines)
+    assert callable(qc.detect_baseline_steps)
     assert callable(etl.parse_iaga2002_file)
+    assert callable(etl.deduplicate_iaga_records)
+    assert callable(etl.infer_station_region)
     assert callable(etl.parse_omni_hro_file)
+    assert callable(etl.parse_omni_any)
+    assert callable(etl.parse_oulu_csv)
+    assert etl.QUALITY_PRIORITY["d"] > etl.QUALITY_PRIORITY["q"] > etl.QUALITY_PRIORITY["p"] > etl.QUALITY_PRIORITY["v"]
     assert callable(ballistic.compute_ballistic_shift)
     assert callable(ballistic.resample_monotonic_series)
 

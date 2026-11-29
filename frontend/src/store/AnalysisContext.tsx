@@ -15,6 +15,7 @@ import {
   computePolarization,
   computeWelchFlr,
   computeWelchPair,
+  deleteEpisode,
   getCatalog,
   getGeomagTimeseries,
   getHealth,
@@ -56,8 +57,11 @@ import { CursorProvider, useCursor } from "./CursorContext";
 import { loadRecentPairs, saveRecentPairs } from "../utils/recentPairs";
 import {
   INITIAL_ANALYSIS_STATE,
+  PREFERRED_DEFAULT_EPISODE_ID,
   analysisReducer,
   getStationBaselineWarning,
+  resolveStationsForCatalog,
+  selectEpisodeFromCatalog,
   type AnalysisAction,
   type AnalysisState,
 } from "./analysisReducer";
@@ -100,6 +104,8 @@ export interface AnalysisContextValue {
   baselineWarning: string | null;
 
   refreshJobsAndCache: () => Promise<void>;
+  refreshCatalog?: (selectEpisodeId?: string) => Promise<void>;
+  removeCustomEpisode?: (episodeId: string) => Promise<void>;
   launchWtcJob: (overrides?: Partial<WTCJobRequest>) => Promise<JobStatusResponse | null>;
   cancelWtcJob: (jobId: string) => Promise<void>;
   openWtcJobResult: (jobId: string) => Promise<void>;
@@ -215,8 +221,10 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   const [state, dispatch] = useReducer(
     analysisReducer,
     INITIAL_ANALYSIS_STATE,
-    (init) => ({ ...init, recentPairs: loadRecentPairs() }),
+    (init) => ({ ...init, episodeId: "", recentPairs: loadRecentPairs() }),
   );
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const didMountRecentRef = useRef(false);
   useEffect(() => {
     if (!didMountRecentRef.current) {
@@ -274,6 +282,113 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   }, []);
 
+  const applyCatalogSnapshot = useCallback(
+    (
+      cat: CatalogResponse,
+      selectEpisodeId?: string,
+      isInitialMount = false,
+    ) => {
+      const cur = stateRef.current;
+      const preferred =
+        selectEpisodeId ??
+        (cur.episodeId ? cur.episodeId : PREFERRED_DEFAULT_EPISODE_ID);
+      const nextEp = selectEpisodeFromCatalog(cat.episodes, preferred);
+      if (!nextEp) {
+        setRawSpaceWeather(null);
+        setGeomag(null);
+        setPolarizationRaw(null);
+        setWelchPairRaw(null);
+        setWelchPairSig(null);
+        setFlrProfileRaw(null);
+        setWtcResult(null);
+        if (cur.episodeId !== "" || cur.viewRangeMs !== null) {
+          dispatch({ type: "SET_EPISODE", episodeId: "", episode: null });
+        }
+        return;
+      }
+
+      const resolved = resolveStationsForCatalog(
+        cat,
+        nextEp.episode_id,
+        cur.stationA,
+        cur.stationB,
+        { preferEpisodeStations: selectEpisodeId !== undefined },
+      );
+      if (resolved.changed) {
+        dispatch({
+          type: "SET_PAIR",
+          stationA: resolved.stationA,
+          stationB: resolved.stationB,
+          recordRecent: false,
+        });
+      }
+
+      if (
+        isInitialMount ||
+        selectEpisodeId !== undefined ||
+        nextEp.episode_id !== cur.episodeId ||
+        !cur.viewRangeMs
+      ) {
+        dispatch({
+          type: "SET_EPISODE",
+          episodeId: nextEp.episode_id,
+          episode: nextEp,
+        });
+      }
+    },
+    [],
+  );
+
+  const refreshCatalog = useCallback(
+    async (selectEpisodeId?: string) => {
+      setLoadingCatalog(true);
+      setGlobalError(null);
+      try {
+        const [h, cat, jobs, cache] = await Promise.all([
+          getHealth(),
+          getCatalog(),
+          listJobs(50),
+          listCacheEntries(undefined, 100),
+        ]);
+        setHealth(h);
+        setCatalog(cat);
+        dispatch({ type: "SET_JOBS", jobs });
+        dispatch({ type: "SET_CACHE_ENTRIES", entries: cache });
+        applyCatalogSnapshot(cat, selectEpisodeId, false);
+      } catch (err) {
+        setGlobalError(
+          err instanceof ApiError
+            ? err.detail
+            : err instanceof Error
+              ? err.message
+              : "Failed to reload station catalog",
+        );
+      } finally {
+        setLoadingCatalog(false);
+      }
+    },
+    [applyCatalogSnapshot],
+  );
+
+  const removeCustomEpisode = useCallback(
+    async (episodeId: string) => {
+      try {
+        await deleteEpisode(episodeId);
+        await refreshCatalog();
+      } catch (err) {
+        setGlobalError(
+          err instanceof ApiError
+            ? err.detail
+            : err instanceof Error
+              ? err.message
+              : "Failed to delete custom episode",
+        );
+        throw err;
+      }
+    },
+    [refreshCatalog],
+  );
+
   // 1. Load catalog, health, initial jobs/cache on mount
   useEffect(() => {
     const ctrl = new AbortController();
@@ -291,11 +406,7 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         setCatalog(cat);
         dispatch({ type: "SET_JOBS", jobs });
         dispatch({ type: "SET_CACHE_ENTRIES", entries: cache });
-        const curEp =
-          cat.episodes.find((ep) => ep.episode_id === state.episodeId) ?? cat.episodes[0];
-        if (curEp && !state.viewRangeMs) {
-          dispatch({ type: "SET_EPISODE", episodeId: curEp.episode_id, episode: curEp });
-        }
+        applyCatalogSnapshot(cat, undefined, true);
       })
       .catch((err) => {
         if ((err as Error).name !== "AbortError") {
@@ -309,8 +420,7 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       });
 
     return () => ctrl.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [applyCatalogSnapshot]);
 
   const activeEpisode = useMemo(
     () => catalog?.episodes.find((e) => e.episode_id === state.episodeId) ?? null,
@@ -371,9 +481,13 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // 2. Fetch raw space weather once per episode (SOLAR-1 shift applied client-side!)
   useEffect(() => {
-    if (!catalog) return;
+    if (!catalog || !state.episodeId) {
+      setRawSpaceWeather(null);
+      return;
+    }
     const ctrl = new AbortController();
     setLoadingTimeseries(true);
+    setRawSpaceWeather(null);
 
     getSpaceWeatherTimeseries(
       {
@@ -404,6 +518,14 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   // 3. Client-side ballistic/manual shift of SOLAR-1 (< 5 ms)
   const shiftedSolar1 = useMemo<ShiftedSolar1Output | null>(() => {
     if (!rawSpaceWeather) return null;
+    if (rawSpaceWeather.solar1.available === false) {
+      return {
+        solar1: rawSpaceWeather.solar1,
+        meanDelayMin: 0,
+        minDelayMin: 0,
+        maxDelayMin: 0,
+      };
+    }
     return applySolar1Shift(rawSpaceWeather.solar1, state.solar1ShiftMode, {
       manualLagMin: state.manualLagMin,
     });
@@ -411,7 +533,11 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // 4. Fetch magnetometer series + polarization (NOT dependent on alpha!)
   useEffect(() => {
-    if (!catalog) return;
+    if (!catalog || !state.episodeId) {
+      setGeomag(null);
+      setPolarizationRaw(null);
+      return;
+    }
     if (baselineWarning) {
       setGeomag(null);
       setPolarizationRaw(null);
@@ -528,7 +654,7 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   // 6. Fetch Welch pair when cross Welch tab is active (alpha NOT in deps!)
   useEffect(() => {
-    if (!catalog) return;
+    if (!catalog || !state.episodeId) return;
     if (state.activeDeckTab !== "welch") return;
 
     const reqSig = currentWelchSig;
@@ -1014,6 +1140,8 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       wtcError,
       baselineWarning,
       refreshJobsAndCache,
+      refreshCatalog,
+      removeCustomEpisode,
       launchWtcJob,
       cancelWtcJob,
       openWtcJobResult,
@@ -1052,6 +1180,8 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
       wtcError,
       baselineWarning,
       refreshJobsAndCache,
+      refreshCatalog,
+      removeCustomEpisode,
       launchWtcJob,
       cancelWtcJob,
       openWtcJobResult,
@@ -1061,7 +1191,7 @@ export const AnalysisProvider: React.FC<{ children: React.ReactNode }> = ({ chil
   );
 
   const isFlrAutoNeeded = state.activeDeckTab === "welch" || mapFlrChainActive;
-  const isFlrReady = Boolean(catalog);
+  const isFlrReady = Boolean(catalog && state.episodeId);
 
   return (
     <AnalysisContext.Provider value={value}>

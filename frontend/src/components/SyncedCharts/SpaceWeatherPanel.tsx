@@ -28,13 +28,19 @@ export const SpaceWeatherPanel: React.FC = () => {
   } = useAnalysis();
   const { setCursorUtcMs } = useCursor();
 
-  const option = useMemo<echarts.EChartsCoreOption | null>(() => {
-    if (!shiftedSolar1 || !rawSpaceWeather) return null;
-    const s1 = shiftedSolar1.solar1;
-    const tsMs = s1.timestamps_utc.map((t) => Date.parse(t));
+  const solar1Available = Boolean(
+    rawSpaceWeather && rawSpaceWeather.solar1.available !== false && shiftedSolar1,
+  );
+  const omniAvailable = Boolean(rawSpaceWeather?.omni?.available);
+  const ouluAvailable = Boolean(rawSpaceWeather?.oulu?.available);
+  const anyAvailable = solar1Available || omniAvailable || ouluAvailable;
+  const usingOmniImfFallback = !solar1Available && omniAvailable;
 
-    const zipPair = (arr: (number | null)[] | undefined, tArr: number[] = tsMs) => {
-      if (!arr) return [];
+  const option = useMemo<echarts.EChartsCoreOption | null>(() => {
+    if (!rawSpaceWeather || !anyAvailable) return null;
+
+    const zipPair = (arr: (number | null)[] | undefined, tArr: number[]) => {
+      if (!arr || tArr.length === 0) return [];
       const out: [number, number | null][] = new Array(tArr.length);
       for (let i = 0; i < tArr.length; i++) {
         out[i] = [tArr[i], arr[i] ?? null];
@@ -42,30 +48,83 @@ export const SpaceWeatherPanel: React.FC = () => {
       return out;
     };
 
-    const bzData = zipPair(s1.series.bz_gsm_nT);
-    const bMagData = zipPair(s1.series.b_mag_gsm_nT);
-    const vswData = tsMs.map((t, i): [number, number | null] => {
-      const vx = s1.series.vx_gse_kms?.[i];
-      return [t, vx !== null && vx !== undefined ? Math.abs(vx) : null];
-    });
-    const pdynData = zipPair(s1.series.pdyn_nPa);
+    const s1 = shiftedSolar1?.solar1 ?? rawSpaceWeather.solar1;
+    const s1TsMs = solar1Available ? s1.timestamps_utc.map((t) => Date.parse(t)) : [];
+    const omniTsMs =
+      omniAvailable && rawSpaceWeather.omni
+        ? rawSpaceWeather.omni.timestamps_utc.map((t) => Date.parse(t))
+        : [];
+    const ouluTsMs =
+      ouluAvailable && rawSpaceWeather.oulu
+        ? rawSpaceWeather.oulu.timestamps_utc.map((t) => Date.parse(t))
+        : [];
 
-    const omniTsMs = rawSpaceWeather.omni?.timestamps_utc.map((t) => Date.parse(t)) ?? [];
+    const baseTsMs =
+      s1TsMs.length > 0
+        ? s1TsMs
+        : omniTsMs.length > 0
+          ? omniTsMs
+          : ouluTsMs.length > 0
+            ? ouluTsMs
+            : rawSpaceWeather.solar1.timestamps_utc.map((t) => Date.parse(t));
+
+    let bzData: [number, number | null][] = [];
+    let bMagData: [number, number | null][] = [];
+    let vswData: [number, number | null][] = [];
+    let pdynData: [number, number | null][] = [];
+    let bzName = "Bz GSM";
+    let bMagName = "|B| GSM";
+    let vswName = "|Vx|";
+    let pdynName = "Pdyn";
+
+    if (solar1Available && shiftedSolar1) {
+      bzData = zipPair(s1.series.bz_gsm_nT, s1TsMs);
+      bMagData = zipPair(s1.series.b_mag_gsm_nT, s1TsMs);
+      vswData = s1TsMs.map((t, i): [number, number | null] => {
+        const vx = s1.series.vx_gse_kms?.[i];
+        return [t, vx !== null && vx !== undefined ? Math.abs(vx) : null];
+      });
+      pdynData = zipPair(s1.series.pdyn_nPa, s1TsMs);
+    } else if (omniAvailable && rawSpaceWeather.omni) {
+      const omSeries = rawSpaceWeather.omni.series;
+      bzName = "OMNI Bz GSM";
+      bMagName = "OMNI |B|";
+      vswName = "OMNI Vsw";
+      pdynName = "OMNI Pdyn";
+      bzData = zipPair(omSeries.bz_gsm_nT, omniTsMs);
+      bMagData = zipPair(omSeries.b_mag_nT ?? omSeries.b_mag_gsm_nT, omniTsMs);
+      vswData = omniTsMs.map((t, i): [number, number | null] => {
+        const fs = omSeries.flow_speed_kms?.[i];
+        if (fs !== null && fs !== undefined) {
+          return [t, fs];
+        }
+        const vx = omSeries.vx_gse_kms?.[i];
+        return [t, vx !== null && vx !== undefined ? Math.abs(vx) : null];
+      });
+      pdynData = zipPair(omSeries.pdyn_nPa, omniTsMs);
+    }
+
     const aeData =
-      rawSpaceWeather.omni?.available ? zipPair(rawSpaceWeather.omni.series.ae_nT, omniTsMs) : [];
+      omniAvailable && rawSpaceWeather.omni
+        ? zipPair(rawSpaceWeather.omni.series.ae_nT, omniTsMs)
+        : [];
     const alData =
-      rawSpaceWeather.omni?.available ? zipPair(rawSpaceWeather.omni.series.al_nT, omniTsMs) : [];
+      omniAvailable && rawSpaceWeather.omni
+        ? zipPair(rawSpaceWeather.omni.series.al_nT, omniTsMs)
+        : [];
     const auData =
-      rawSpaceWeather.omni?.available ? zipPair(rawSpaceWeather.omni.series.au_nT, omniTsMs) : [];
+      omniAvailable && rawSpaceWeather.omni
+        ? zipPair(rawSpaceWeather.omni.series.au_nT, omniTsMs)
+        : [];
 
-    const ouluTsMs = rawSpaceWeather.oulu?.timestamps_utc.map((t) => Date.parse(t)) ?? [];
     const ouluDeltaData =
-      rawSpaceWeather.oulu?.available
+      ouluAvailable && rawSpaceWeather.oulu
         ? zipPair(rawSpaceWeather.oulu.delta_n_pct, ouluTsMs)
         : [];
 
-    const xMin = episodeBoundsMs?.[0] ?? tsMs[0];
-    const xMax = episodeBoundsMs?.[1] ?? tsMs[tsMs.length - 1];
+    const xMin = episodeBoundsMs?.[0] ?? baseTsMs[0];
+    const xMax = episodeBoundsMs?.[1] ?? baseTsMs[baseTsMs.length - 1];
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax)) return null;
 
     return {
       animation: false,
@@ -188,7 +247,7 @@ export const SpaceWeatherPanel: React.FC = () => {
       ],
       series: [
         {
-          name: "Bz GSM",
+          name: bzName,
           type: "line",
           xAxisIndex: 0,
           yAxisIndex: 0,
@@ -196,15 +255,19 @@ export const SpaceWeatherPanel: React.FC = () => {
           lineStyle: { width: 1.4, color: "#f43f5e" },
           itemStyle: { color: "#f43f5e" },
           data: bzData,
-          markLine: {
-            silent: true,
-            symbol: "none",
-            lineStyle: { color: "rgba(148,163,184,0.45)", type: "dashed" },
-            data: [{ yAxis: 0 }],
-          },
+          ...(solar1Available || omniAvailable
+            ? {
+                markLine: {
+                  silent: true,
+                  symbol: "none",
+                  lineStyle: { color: "rgba(148,163,184,0.45)", type: "dashed" },
+                  data: [{ yAxis: 0 }],
+                },
+              }
+            : {}),
         },
         {
-          name: "|B| GSM",
+          name: bMagName,
           type: "line",
           xAxisIndex: 0,
           yAxisIndex: 0,
@@ -214,7 +277,7 @@ export const SpaceWeatherPanel: React.FC = () => {
           data: bMagData,
         },
         {
-          name: "|Vx|",
+          name: vswName,
           type: "line",
           xAxisIndex: 1,
           yAxisIndex: 1,
@@ -224,7 +287,7 @@ export const SpaceWeatherPanel: React.FC = () => {
           data: vswData,
         },
         {
-          name: "Pdyn",
+          name: pdynName,
           type: "line",
           xAxisIndex: 1,
           yAxisIndex: 2,
@@ -275,7 +338,15 @@ export const SpaceWeatherPanel: React.FC = () => {
         },
       ],
     };
-  }, [shiftedSolar1, rawSpaceWeather, episodeBoundsMs]);
+  }, [
+    rawSpaceWeather,
+    shiftedSolar1,
+    solar1Available,
+    omniAvailable,
+    ouluAvailable,
+    anyAvailable,
+    episodeBoundsMs,
+  ]);
 
   const { containerRef } = useSyncedEChart({
     option,
@@ -287,66 +358,142 @@ export const SpaceWeatherPanel: React.FC = () => {
   });
 
   const exportBase = buildExportFilename(
-    ["space_weather", state.episodeId, state.solar1ShiftMode],
+    [
+      "space_weather",
+      state.episodeId,
+      solar1Available ? state.solar1ShiftMode : omniAvailable ? "omni_bsn" : "oulu_only",
+    ],
     "svg",
   ).replace(/\.svg$/, "");
 
   const getExportSvg = useCallback(() => {
     if (!option) return null;
+    const sources: string[] = [];
+    if (solar1Available) sources.push(`SOLAR-1 (${state.solar1ShiftMode})`);
+    if (omniAvailable) sources.push("OMNI");
+    if (ouluAvailable) sources.push("OULU NM");
     return renderEChartsToSvg(option, {
       width: 920,
       height: 360,
       theme: state.exportTheme,
       viewRangeMs: state.viewRangeMs,
       title: `Space Weather (${state.episodeId})`,
-      desc: `SOLAR-1 (${state.solar1ShiftMode}), OMNI, OULU NM`,
+      desc: sources.join(", ") || "Space Weather",
     });
-  }, [option, state.exportTheme, state.viewRangeMs, state.episodeId, state.solar1ShiftMode]);
+  }, [
+    option,
+    solar1Available,
+    omniAvailable,
+    ouluAvailable,
+    state.exportTheme,
+    state.viewRangeMs,
+    state.episodeId,
+    state.solar1ShiftMode,
+  ]);
 
   const getExportCsv = useCallback(() => {
-    if (!shiftedSolar1 || !rawSpaceWeather) return null;
-    const s1 = shiftedSolar1.solar1;
+    if (!rawSpaceWeather || !anyAvailable) return null;
     const omniMap = new Map<string, number>();
-    if (rawSpaceWeather.omni?.available) {
+    if (omniAvailable && rawSpaceWeather.omni) {
       rawSpaceWeather.omni.timestamps_utc.forEach((t, idx) => omniMap.set(t, idx));
     }
     const ouluMap = new Map<string, number>();
-    if (rawSpaceWeather.oulu?.available) {
+    if (ouluAvailable && rawSpaceWeather.oulu) {
       rawSpaceWeather.oulu.timestamps_utc.forEach((t, idx) => ouluMap.set(t, idx));
     }
-    const rows = s1.timestamps_utc.map((t, i) => {
+
+    if (solar1Available && shiftedSolar1) {
+      const s1 = shiftedSolar1.solar1;
+      const rows = s1.timestamps_utc.map((t, i) => {
+        const oi = omniMap.get(t);
+        const nmi = ouluMap.get(t);
+        return [
+          t,
+          s1.series.bz_gsm_nT?.[i] ?? null,
+          s1.series.b_mag_gsm_nT?.[i] ?? null,
+          s1.series.vx_gse_kms?.[i] ?? null,
+          s1.series.pdyn_nPa?.[i] ?? null,
+          s1.propagation_delay_min[i] ?? null,
+          oi !== undefined ? (rawSpaceWeather.omni?.series.ae_nT?.[oi] ?? null) : null,
+          oi !== undefined ? (rawSpaceWeather.omni?.series.au_nT?.[oi] ?? null) : null,
+          oi !== undefined ? (rawSpaceWeather.omni?.series.al_nT?.[oi] ?? null) : null,
+          nmi !== undefined ? (rawSpaceWeather.oulu?.delta_n_pct?.[nmi] ?? null) : null,
+        ];
+      });
+      return formatCsvWithMetadata(
+        {
+          episode_id: state.episodeId,
+          solar1_available: true,
+          solar1_time_frame: s1.time_frame,
+          solar1_shift_mode: state.solar1ShiftMode,
+          ref_distance_km: s1.ref_distance_km,
+          manual_lag_min: state.solar1ShiftMode === "manual" ? state.manualLagMin : "",
+          omni_available: omniAvailable,
+          oulu_available: ouluAvailable,
+          oulu_baseline_cpm: rawSpaceWeather.oulu?.baseline_cpm ?? "",
+        },
+        [
+          "timestamp_utc",
+          "bz_gsm_nT",
+          "b_mag_gsm_nT",
+          "vx_gse_kms",
+          "pdyn_nPa",
+          "solar1_delay_min",
+          "omni_ae_nT",
+          "omni_au_nT",
+          "omni_al_nT",
+          "oulu_delta_n_pct",
+        ],
+        rows,
+      );
+    }
+
+    const baseTimestamps =
+      omniAvailable && rawSpaceWeather.omni && rawSpaceWeather.omni.timestamps_utc.length > 0
+        ? rawSpaceWeather.omni.timestamps_utc
+        : ouluAvailable && rawSpaceWeather.oulu && rawSpaceWeather.oulu.timestamps_utc.length > 0
+          ? rawSpaceWeather.oulu.timestamps_utc
+          : rawSpaceWeather.solar1.timestamps_utc;
+
+    const rows = baseTimestamps.map((t) => {
       const oi = omniMap.get(t);
       const nmi = ouluMap.get(t);
+      const omSeries = rawSpaceWeather.omni?.series;
+      const fs = oi !== undefined ? omSeries?.flow_speed_kms?.[oi] : undefined;
+      const vx = oi !== undefined ? omSeries?.vx_gse_kms?.[oi] : undefined;
+      const vsw =
+        fs !== null && fs !== undefined
+          ? fs
+          : vx !== null && vx !== undefined
+            ? Math.abs(vx)
+            : null;
       return [
         t,
-        s1.series.bz_gsm_nT?.[i] ?? null,
-        s1.series.b_mag_gsm_nT?.[i] ?? null,
-        s1.series.vx_gse_kms?.[i] ?? null,
-        s1.series.pdyn_nPa?.[i] ?? null,
-        s1.propagation_delay_min[i] ?? null,
-        oi !== undefined ? (rawSpaceWeather.omni?.series.ae_nT?.[oi] ?? null) : null,
-        oi !== undefined ? (rawSpaceWeather.omni?.series.au_nT?.[oi] ?? null) : null,
-        oi !== undefined ? (rawSpaceWeather.omni?.series.al_nT?.[oi] ?? null) : null,
+        oi !== undefined ? (omSeries?.bz_gsm_nT?.[oi] ?? null) : null,
+        oi !== undefined ? (omSeries?.b_mag_nT?.[oi] ?? omSeries?.b_mag_gsm_nT?.[oi] ?? null) : null,
+        vsw,
+        oi !== undefined ? (omSeries?.pdyn_nPa?.[oi] ?? null) : null,
+        oi !== undefined ? (omSeries?.ae_nT?.[oi] ?? null) : null,
+        oi !== undefined ? (omSeries?.au_nT?.[oi] ?? null) : null,
+        oi !== undefined ? (omSeries?.al_nT?.[oi] ?? null) : null,
         nmi !== undefined ? (rawSpaceWeather.oulu?.delta_n_pct?.[nmi] ?? null) : null,
       ];
     });
     return formatCsvWithMetadata(
       {
         episode_id: state.episodeId,
-        solar1_time_frame: s1.time_frame,
-        solar1_shift_mode: state.solar1ShiftMode,
-        ref_distance_km: s1.ref_distance_km,
-        manual_lag_min: state.solar1ShiftMode === "manual" ? state.manualLagMin : "",
-        omni_available: Boolean(rawSpaceWeather.omni?.available),
+        solar1_available: false,
+        imf_plasma_source: omniAvailable ? "OMNI (BSN)" : "none",
+        omni_available: omniAvailable,
+        oulu_available: ouluAvailable,
         oulu_baseline_cpm: rawSpaceWeather.oulu?.baseline_cpm ?? "",
       },
       [
         "timestamp_utc",
-        "bz_gsm_nT",
-        "b_mag_gsm_nT",
-        "vx_gse_kms",
-        "pdyn_nPa",
-        "solar1_delay_min",
+        "omni_bz_gsm_nT",
+        "omni_b_mag_nT",
+        "omni_vsw_kms",
+        "omni_pdyn_nPa",
         "omni_ae_nT",
         "omni_au_nT",
         "omni_al_nT",
@@ -354,7 +501,17 @@ export const SpaceWeatherPanel: React.FC = () => {
       ],
       rows,
     );
-  }, [shiftedSolar1, rawSpaceWeather, state.episodeId, state.solar1ShiftMode, state.manualLagMin]);
+  }, [
+    rawSpaceWeather,
+    shiftedSolar1,
+    solar1Available,
+    omniAvailable,
+    ouluAvailable,
+    anyAvailable,
+    state.episodeId,
+    state.solar1ShiftMode,
+    state.manualLagMin,
+  ]);
 
   return (
     <section className="panel-card deck-panel">
@@ -362,17 +519,31 @@ export const SpaceWeatherPanel: React.FC = () => {
         <div className="panel-title-group">
           <Sun size={15} color="#f59e0b" />
           <span>Space Weather: SOLAR-1 · OMNI · OULU NM</span>
-          {shiftedSolar1 && (
+          {solar1Available && shiftedSolar1 ? (
             <span className="pill pill-accent mono">
               {formatSolar1TimeFrame(state.solar1ShiftMode, shiftedSolar1.meanDelayMin)}
             </span>
-          )}
+          ) : usingOmniImfFallback ? (
+            <span className="pill pill-warn mono" data-testid="sw-solar1-fallback-badge">
+              SOLAR-1 unavailable · OMNI (BSN)
+            </span>
+          ) : rawSpaceWeather ? (
+            <span className="pill pill-warn" data-testid="sw-solar1-unavailable-badge">
+              SOLAR-1 unavailable
+            </span>
+          ) : null}
         </div>
         <div className="panel-controls">
-          {rawSpaceWeather?.omni && !rawSpaceWeather.omni.available && (
+          {rawSpaceWeather?.omni && !omniAvailable && (
             <span className="pill pill-warn">
               <AlertCircle size={12} />
               <span>OMNI unavailable for this episode</span>
+            </span>
+          )}
+          {rawSpaceWeather?.oulu && !ouluAvailable && (
+            <span className="pill pill-warn" data-testid="sw-oulu-unavailable-badge">
+              <AlertCircle size={12} />
+              <span>OULU unavailable</span>
             </span>
           )}
           {loadingTimeseries && <span className="pill">Loading…</span>}
@@ -387,10 +558,23 @@ export const SpaceWeatherPanel: React.FC = () => {
         </div>
       </div>
       <div className="panel-body">
-        <div className="chart-fill-wrap">
-          <div ref={containerRef} className="chart-host" />
-          <CursorOverlayLine viewRangeMs={state.viewRangeMs} top="12%" bottom="7%" />
-        </div>
+        {rawSpaceWeather && !anyAvailable ? (
+          <div className="empty-note sw-empty-state" data-testid="sw-empty-state">
+            <AlertCircle size={18} color="var(--warn)" />
+            <div>
+              <strong>Space weather auxiliary streams unavailable</strong>
+            </div>
+            <div className="hint-text">
+              No SOLAR-1, OMNI, or OULU NM data were imported for this episode. Magnetometer
+              analysis remains fully available on the other tabs.
+            </div>
+          </div>
+        ) : (
+          <div className="chart-fill-wrap">
+            <div ref={containerRef} className="chart-host" />
+            <CursorOverlayLine viewRangeMs={state.viewRangeMs} top="12%" bottom="7%" />
+          </div>
+        )}
       </div>
     </section>
   );

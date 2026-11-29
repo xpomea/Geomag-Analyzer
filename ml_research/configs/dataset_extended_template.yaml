@@ -4,12 +4,14 @@ tag: extended_v1
 
 # Base October 2026 clean bundle to merge with external acquisitions (optional; set null to build standalone)
 base_npz: ml_research/data_cache/geomag_ml_oct2026_clean_v1.npz
+base_overlap_policy: keep_base   # keep_base | higher_quality_only
+station_whitelist: from_base     # "from_base" | [list of IAGA codes] | null
 external_dir: ml_research/data_external
 out_dir: ml_research/data_cache
 
 # External data globs / directories (strictly read-only outside ml_research/data_cache)
 intermagnet_dirs:
-  - ml_research/data_external/intermagnet/*.min
+  - ml_research/data_external/intermagnet
 omni_files:
   - ml_research/data_external/omni/*.asc
 kp_files:
@@ -22,6 +24,9 @@ auto_quiet_from_kp: true
 
 episode_gap_minutes: 60
 include_short_interp: true
+enable_auto_qc: true
+qc_chunk_minutes: 10080
+qc_overlap_minutes: 360
 ballistic_ref_distance_km: 1400000.0
 ballistic_smooth_window_min: 31
 variation_step_policy: flag_qc_exclude

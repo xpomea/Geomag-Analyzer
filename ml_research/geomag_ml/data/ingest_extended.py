@@ -16,6 +16,7 @@ from geomag_ml.core_bridge import (
     import_conventions,
     import_etl_parsers,
     import_mlt,
+    import_qc,
 )
 from geomag_ml.data.build_dataset import build_qc_exclusion_masks, detect_baseline_step_warnings
 from geomag_ml.data.schema import (
@@ -194,15 +195,7 @@ def load_external_omni(paths: list[Path]) -> pd.DataFrame:
     frames: list[pd.DataFrame] = []
     for raw_path in paths:
         p = Path(raw_path)
-        suf = p.suffix.lower()
-        if suf in (".asc", ".txt", ".dat"):
-            df = etl.parse_omni_hro_file(p)
-        elif suf == ".parquet":
-            df = pd.read_parquet(p)
-        elif suf == ".csv":
-            df = pd.read_csv(p, encoding="utf-8")
-        else:
-            raise ValueError(f"Unsupported OMNI file extension: {p}")
+        df = etl.parse_omni_any(p, date_to_episode_fn=None)
 
         if "timestamp_utc" not in df.columns:
             raise ValueError(f"OMNI file {p} lacks 'timestamp_utc' column")
@@ -345,6 +338,15 @@ def build_extended_dataset(
     step_warn_nT = float(config.get("variation_step_warn_nT", 30.0))
     ref_distance_km = float(config.get("ballistic_ref_distance_km", 1_400_000.0))
     smooth_window_min = int(config.get("ballistic_smooth_window_min", 31))
+    base_overlap_policy = str(config.get("base_overlap_policy", "keep_base")).strip().lower()
+    if base_overlap_policy not in ("keep_base", "higher_quality_only"):
+        raise ValueError(
+            f"Unsupported base_overlap_policy {base_overlap_policy!r}; expected 'keep_base' or 'higher_quality_only'."
+        )
+    base_default_quality = str(config.get("base_default_quality", "v")).strip().lower()
+    enable_auto_qc = bool(config.get("enable_auto_qc", True))
+    qc_chunk_minutes = int(config.get("qc_chunk_minutes", 10_080))
+    qc_overlap_minutes = int(config.get("qc_overlap_minutes", 360))
     region_overrides: dict[str, str] = {
         str(k).strip().upper(): str(v)
         for k, v in (config.get("station_region_overrides") or {}).items()
@@ -353,6 +355,7 @@ def build_extended_dataset(
     etl = import_etl_parsers()
     conv = import_conventions()
     mlt_mod = import_mlt()
+    qc_mod = import_qc()
 
     base_arrays: dict[str, np.ndarray] | None = None
     base_meta: dict[str, Any] = {}
@@ -363,13 +366,40 @@ def build_extended_dataset(
             raise FileNotFoundError(f"Configured base_npz not found: {base_path}")
         base_arrays, base_meta = load_ml_dataset(base_path, validate=True)
 
-    # 1. Discover and parse external .min files
+    raw_whitelist = config.get("station_whitelist", None)
+    allowed_codes: set[str] | None = None
+    if raw_whitelist is not None:
+        if isinstance(raw_whitelist, str):
+            wl_norm = raw_whitelist.strip().lower()
+            if wl_norm == "from_base":
+                if base_arrays is None:
+                    raise ValueError("station_whitelist='from_base' requires a configured base_npz.")
+                allowed_codes = {str(c).strip().upper() for c in base_meta["station_codes"]}
+            else:
+                raise ValueError(
+                    f"Unsupported string station_whitelist {raw_whitelist!r}; expected 'from_base', list, or null."
+                )
+        elif isinstance(raw_whitelist, (list, tuple, set)):
+            allowed_codes = {str(c).strip().upper() for c in raw_whitelist if str(c).strip()}
+        else:
+            raise ValueError(
+                f"station_whitelist must be 'from_base', a list of IAGA codes, or null, got {type(raw_whitelist).__name__}."
+            )
+
+    # 1. Discover, parse, filter, and deduplicate external .min files (d > q > p > v)
     min_entries = config.get("intermagnet_dirs") or []
     min_files = _expand_file_patterns(min_entries, root, dir_patterns=("*.min",))
     if not min_entries and not min_files and ext_dir.is_dir():
         min_files = sorted(ext_dir.rglob("*.min"))
 
-    parsed_recs: list[Any] = [etl.parse_iaga2002_file(p) for p in min_files]
+    raw_pairs: list[tuple[Path, Any]] = [(p, etl.parse_iaga2002_file(p)) for p in min_files]
+    if allowed_codes is not None:
+        raw_pairs = [(p, rec) for p, rec in raw_pairs if rec.iaga_code in allowed_codes]
+
+    dedup_selected, dedup_resolved = etl.deduplicate_iaga_records(raw_pairs)
+    parsed_pairs: list[tuple[Path, Any]] = [
+        dedup_selected[k] for k in sorted(dedup_selected.keys())
+    ]
 
     # 2. Build unified sorted station registry
     station_info: dict[str, dict[str, Any]] = {}
@@ -379,15 +409,18 @@ def build_extended_dataset(
         base_coords = base_arrays["station_coords"]
         base_has_bl = base_arrays["station_has_baseline"]
         for i, code in enumerate(base_codes):
-            station_info[code] = {
+            code_u = str(code).strip().upper()
+            if allowed_codes is not None and code_u not in allowed_codes:
+                continue
+            station_info[code_u] = {
                 "lat_deg": float(base_coords[i, 0]),
                 "lon_deg": float(base_coords[i, 1]),
-                "region": base_regions[i],
+                "region": region_overrides.get(code_u) or str(base_regions[i]),
                 "has_baseline": bool(base_has_bl[i]),
             }
 
     ext_station_chunks: dict[str, list[np.ndarray]] = {}
-    for rec in parsed_recs:
+    for p, rec in parsed_pairs:
         code = rec.iaga_code
         if np.any(rec.is_valid_xyz):
             ext_station_chunks.setdefault(code, []).append(
@@ -400,7 +433,14 @@ def build_extended_dataset(
                 )
             )
         if code not in station_info:
-            reg = infer_station_region(rec.lon_deg, region_overrides.get(code))
+            parent_hint = p.parent.parent.name if p.parent.parent != p.parent else None
+            reg = region_overrides.get(code) or etl.infer_station_region(
+                float(rec.lat_deg),
+                float(rec.lon_deg),
+                iaga_code=code,
+                parent_hint=parent_hint,
+                known_station_regions=etl.KNOWN_STATION_REGIONS,
+            )
             station_info[code] = {
                 "lat_deg": float(rec.lat_deg),
                 "lon_deg": float(rec.lon_deg),
@@ -425,7 +465,10 @@ def build_extended_dataset(
     st_to_idx = {c: i for i, c in enumerate(station_codes)}
 
     station_regions = [
-        infer_station_region(station_info[c]["lon_deg"], region_overrides.get(c) or station_info[c]["region"])
+        infer_station_region(
+            station_info[c]["lon_deg"],
+            region_overrides.get(c) or station_info[c]["region"],
+        )
         for c in station_codes
     ]
     lats = np.array([station_info[c]["lat_deg"] for c in station_codes], dtype=np.float64)
@@ -455,7 +498,7 @@ def build_extended_dataset(
             s_b, e_b = int(base_eb[k, 0]), int(base_eb[k, 1])
             known_eps.append((int(base_ts[s_b]), int(base_ts[e_b - 1]), str(ep_id)))
 
-    for rec in parsed_recs:
+    for _, rec in parsed_pairs:
         all_ts_parts.append(timestamps_to_unix_s(rec.timestamps_utc))
 
     merged_unix = np.unique(np.concatenate(all_ts_parts))
@@ -466,30 +509,38 @@ def build_extended_dataset(
     )
     n_t = timestamps_unix_s.shape[0]
 
-    # 4. Populate magnetometer tensor X_raw and masks
+    # 4. Populate magnetometer tensor X_raw and masks without overwriting base_npz
     x_raw = np.full((n_t, n_st, 3), np.nan, dtype=np.float32)
     m_raw_valid = np.zeros((n_t, n_st), dtype=np.bool_)
     m_interpolated = np.zeros((n_t, n_st), dtype=np.bool_)
     m_despiked = np.zeros((n_t, n_st), dtype=np.bool_)
     m_known_spikes = np.zeros((n_t, n_st), dtype=np.bool_)
     base_qc_disabled = np.zeros((n_t, n_st), dtype=bool)
+    base_protected = np.zeros((n_t, n_st), dtype=bool)
 
     if base_arrays is not None:
         base_ts = base_arrays["timestamps_unix_s"]
         pos_t = np.searchsorted(timestamps_unix_s, base_ts)
         base_codes = list(base_meta["station_codes"])
         for j, code in enumerate(base_codes):
-            i = st_to_idx[code]
+            code_u = str(code).strip().upper()
+            if code_u not in st_to_idx:
+                continue
+            i = st_to_idx[code_u]
             x_raw[pos_t, i, :] = base_arrays["X_raw"][:, j, :]
             m_raw_valid[pos_t, i] = base_arrays["M_raw_valid"][:, j]
             m_interpolated[pos_t, i] = base_arrays["M_interpolated"][:, j]
             m_despiked[pos_t, i] = base_arrays["M_despiked"][:, j]
             m_known_spikes[pos_t, i] = base_arrays["M_known_spikes"][:, j]
-            base_qc_disabled[pos_t, i] = base_arrays["M_valid"][:, j] & (~base_arrays["M_qc_clean"][:, j])
+            base_valid_j = base_arrays["M_valid"][:, j].astype(bool)
+            base_qc_disabled[pos_t, i] = base_valid_j & (~base_arrays["M_qc_clean"][:, j].astype(bool))
+            base_protected[pos_t, i] = base_valid_j
 
-    # Group external records per timestamp across episodes (handles mid-day >60 min gaps)
-    chunks_by_ep_st: dict[tuple[int, int], list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {}
-    for rec in parsed_recs:
+    # Group external records per timestamp across episodes (preserving in-memory scalar F_ep and quality code)
+    chunks_by_ep_st: dict[
+        tuple[int, int], list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]]
+    ] = {}
+    for _, rec in parsed_pairs:
         rec_s = timestamps_to_unix_s(rec.timestamps_utc)
         if rec_s.size == 0:
             continue
@@ -499,39 +550,160 @@ def build_extended_dataset(
         ep_of_pts = episode_idx[pos_t]
         st_i = st_to_idx[rec.iaga_code]
         rec_xyz = np.column_stack([rec.x_nT, rec.y_nT, rec.z_nT])
+        rec_f = np.asarray(rec.f_scalar_nT, dtype=np.float64)
         for e_val in np.unique(ep_of_pts):
             sel = ep_of_pts == e_val
             chunks_by_ep_st.setdefault((int(e_val), st_i), []).append(
-                (rec_s[sel], rec_xyz[sel], rec.is_valid_xyz[sel])
+                (rec_s[sel], rec_xyz[sel], rec_f[sel], rec.is_valid_xyz[sel], str(rec.quality_code))
             )
 
-    for (e_i, st_i), chunks in chunks_by_ep_st.items():
+    auto_qc_excluded = np.zeros((n_t, n_st), dtype=bool)
+    auto_qc_despiked_count = 0
+    all_plateau_intervals: list[dict[str, Any]] = []
+    all_flatline_intervals: list[dict[str, Any]] = []
+    all_baseline_step_events: list[dict[str, Any]] = []
+
+    base_rank = int(etl.QUALITY_PRIORITY.get(base_default_quality, 1))
+    eps_with_ext = sorted({e_i for (e_i, _) in chunks_by_ep_st})
+    for e_i in eps_with_ext:
         s_ep, e_ep = int(episode_bounds[e_i, 0]), int(episode_bounds[e_i, 1])
         ep_grid_s = timestamps_unix_s[s_ep:e_ep]
-        # Preserve any existing base_npz data inside this episode before overlaying external chunks
-        xyz_ep = x_raw[s_ep:e_ep, st_i, :].astype(np.float64)
-        valid_ep = m_raw_valid[s_ep:e_ep, st_i].copy()
-        xyz_ep[~valid_ep] = np.nan
-        for chunk_s, chunk_xyz, chunk_valid in chunks:
-            pos = np.searchsorted(ep_grid_s, chunk_s)
-            if np.any(pos >= ep_grid_s.shape[0]) or not np.array_equal(ep_grid_s[pos], chunk_s):
-                raise ValueError(
-                    f"Aligned external chunk timestamps outside episode {episode_ids[e_i]!r}"
-                )
-            take = chunk_valid | (~valid_ep[pos])
-            pos_take = pos[take]
-            xyz_ep[pos_take] = chunk_xyz[take]
-            valid_ep[pos_take] = chunk_valid[take]
-        if include_short_interp:
-            xyz_filled, interp_ep = conv.interpolate_short_gaps(xyz_ep, valid_ep, max_gap=3)
-        else:
-            xyz_filled = xyz_ep
-            xyz_filled[~valid_ep] = np.nan
-            interp_ep = np.zeros(e_ep - s_ep, dtype=bool)
+        n_ep = e_ep - s_ep
 
-        m_raw_valid[s_ep:e_ep, st_i] = valid_ep
-        m_interpolated[s_ep:e_ep, st_i] = interp_ep
-        x_raw[s_ep:e_ep, st_i, :] = xyz_filled.astype(np.float32)
+        ep_station_xyz: dict[str, np.ndarray] = {}
+        ep_station_valid: dict[str, np.ndarray] = {}
+        ep_station_f: dict[str, np.ndarray | None] = {}
+        ep_station_coords: dict[str, tuple[float, float]] = {}
+        ext_accepted_stations: set[int] = set()
+        ep_base_protected = base_protected[s_ep:e_ep].copy()
+
+        for st_i, code in enumerate(station_codes):
+            has_base_ep = bool(np.any(ep_base_protected[:, st_i]))
+            chunks = chunks_by_ep_st.get((e_i, st_i))
+            if not has_base_ep and not chunks:
+                continue
+
+            xyz_ep = x_raw[s_ep:e_ep, st_i, :].astype(np.float64)
+            prot_st = ep_base_protected[:, st_i]
+            xyz_ep[~prot_st] = np.nan
+            valid_ep = prot_st.copy()
+            f_ep = np.full(n_ep, np.nan, dtype=np.float64)
+            ext_written = np.zeros(n_ep, dtype=bool)
+
+            if chunks:
+                for chunk_s, chunk_xyz, chunk_f, chunk_valid, chunk_q in chunks:
+                    pos = np.searchsorted(ep_grid_s, chunk_s)
+                    if np.any(pos >= n_ep) or not np.array_equal(ep_grid_s[pos], chunk_s):
+                        raise ValueError(
+                            f"Aligned external chunk timestamps outside episode {episode_ids[e_i]!r}"
+                        )
+                    if base_overlap_policy == "keep_base":
+                        take = (~ep_base_protected[pos, st_i]) & (~ext_written[pos]) & chunk_valid
+                    else:
+                        chunk_rank = int(etl.QUALITY_PRIORITY.get(chunk_q.lower(), 0))
+                        if chunk_rank > base_rank:
+                            take = (~ext_written[pos]) & chunk_valid
+                            if np.any(take):
+                                pos_ovr = pos[take]
+                                ep_base_protected[pos_ovr, st_i] = False
+                                base_qc_disabled[s_ep + pos_ovr, st_i] = False
+                        else:
+                            take = (~ep_base_protected[pos, st_i]) & (~ext_written[pos]) & chunk_valid
+
+                    if np.any(take):
+                        pos_take = pos[take]
+                        xyz_ep[pos_take] = chunk_xyz[take]
+                        valid_ep[pos_take] = True
+                        f_ep[pos_take] = chunk_f[take]
+                        ext_written[pos_take] = True
+
+            if np.any(ext_written):
+                ext_accepted_stations.add(st_i)
+
+            ep_station_xyz[code] = xyz_ep
+            ep_station_valid[code] = valid_ep
+            ep_station_f[code] = f_ep if bool(np.any(np.isfinite(f_ep))) else None
+            ep_station_coords[code] = (float(lats[st_i]), float(lons[st_i]))
+
+        if not ext_accepted_stations:
+            continue
+
+        max_gap = 3 if include_short_interp else 0
+        report = qc_mod.run_network_qc(
+            ep_station_xyz,
+            ep_station_coords,
+            station_f=ep_station_f,
+            station_valid=ep_station_valid,
+            timestamps_unix_s=ep_grid_s,
+            enable_despike=enable_auto_qc,
+            max_interp_gap=max_gap,
+            detect_flatlines_enabled=enable_auto_qc,
+            detect_plateaus_enabled=enable_auto_qc,
+            detect_steps_enabled=enable_auto_qc,
+            variation_step_policy=variation_step_policy,
+            chunk_minutes=qc_chunk_minutes,
+            overlap_minutes=qc_overlap_minutes,
+        )
+
+        accepted_codes = {station_codes[st_i] for st_i in ext_accepted_stations}
+        for st_i in sorted(ext_accepted_stations):
+            code = station_codes[st_i]
+            write_mask = ~ep_base_protected[:, st_i]
+            if not bool(np.any(write_mask)):
+                continue
+
+            m_raw_valid[s_ep:e_ep, st_i] = np.where(
+                write_mask, report.is_valid_xyz[code], m_raw_valid[s_ep:e_ep, st_i]
+            )
+            m_interpolated[s_ep:e_ep, st_i] = np.where(
+                write_mask, report.is_interpolated[code], m_interpolated[s_ep:e_ep, st_i]
+            )
+            m_despiked[s_ep:e_ep, st_i] = np.where(
+                write_mask, report.was_despiked[code], m_despiked[s_ep:e_ep, st_i]
+            )
+            x_raw[s_ep:e_ep, st_i, :] = np.where(
+                write_mask[:, None],
+                report.cleaned_xyz[code].astype(np.float32),
+                x_raw[s_ep:e_ep, st_i, :],
+            )
+
+            qc_excl_st = write_mask & (
+                report.plateau_masks[code]
+                | report.flatline_masks[code]
+                | (
+                    report.baseline_step_masks[code]
+                    if variation_step_policy == "flag_qc_exclude"
+                    else False
+                )
+            )
+            auto_qc_excluded[s_ep:e_ep, st_i] |= qc_excl_st
+            auto_qc_despiked_count += int(np.sum(write_mask & report.was_despiked[code]))
+
+        has_intervals = bool(report.plateau_intervals or report.flatline_intervals)
+        ep_ts_iso = (
+            [datetime.fromtimestamp(int(t), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ") for t in ep_grid_s]
+            if has_intervals
+            else None
+        )
+        for iv in report.plateau_intervals:
+            if iv.station_iaga in accepted_codes:
+                d = iv.to_dict(timestamps_iso=ep_ts_iso)
+                d["episode_id"] = episode_ids[e_i]
+                d["global_start_idx"] = s_ep + int(iv.start_idx)
+                d["global_end_idx"] = s_ep + int(iv.end_idx)
+                all_plateau_intervals.append(d)
+        for iv in report.flatline_intervals:
+            if iv.station_iaga in accepted_codes:
+                d = iv.to_dict(timestamps_iso=ep_ts_iso)
+                d["episode_id"] = episode_ids[e_i]
+                d["global_start_idx"] = s_ep + int(iv.start_idx)
+                d["global_end_idx"] = s_ep + int(iv.end_idx)
+                all_flatline_intervals.append(d)
+        for ev in report.baseline_step_events:
+            if ev.station_iaga in accepted_codes:
+                d = ev.to_dict()
+                d["episode_id"] = episode_ids[e_i]
+                all_baseline_step_events.append(d)
 
     m_valid = (m_raw_valid | m_interpolated) if include_short_interp else m_raw_valid.copy()
     x_raw[~m_valid] = np.nan
@@ -543,7 +715,7 @@ def build_extended_dataset(
         episode_ids,
         config.get("qc_exclusions"),
     )
-    m_qc_clean = m_valid & (~base_qc_disabled) & (~multi_mask)
+    m_qc_clean = m_valid & (~base_qc_disabled) & (~auto_qc_excluded) & (~multi_mask)
     if variation_step_policy == "flag_qc_exclude":
         m_qc_clean &= ~var_step_mask
 
@@ -675,20 +847,74 @@ def build_extended_dataset(
         dir_patterns=("*.parquet", "*.csv"),
     )
     if oulu_paths:
+        oulu_frames: list[pd.DataFrame] = []
         for o_p in oulu_paths:
-            o_df = pd.read_parquet(o_p) if o_p.suffix.lower() == ".parquet" else pd.read_csv(o_p, encoding="utf-8")
-            o_ts = timestamps_to_unix_s(pd.to_datetime(o_df["timestamp_utc"], utc=True))
-            pos_ou = np.searchsorted(timestamps_unix_s, o_ts)
-            in_rng = pos_ou < n_t
-            pos_ok = pos_ou[in_rng]
-            exact = timestamps_unix_s[pos_ok] == o_ts[in_rng]
-            if np.any(exact):
-                target_idx = pos_ok[exact]
-                ext_oulu = pd.to_numeric(
-                    o_df["delta_n_pct"], errors="coerce"
-                ).to_numpy(dtype=np.float32)[in_rng][exact]
-                cur_oulu = oulu_delta_n_pct[target_idx]
-                oulu_delta_n_pct[target_idx] = np.where(np.isfinite(ext_oulu), ext_oulu, cur_oulu)
+            if o_p.suffix.lower() == ".parquet":
+                o_df = pd.read_parquet(o_p).copy()
+                if "timestamp_utc" not in o_df.columns:
+                    raise ValueError(f"OULU parquet {o_p} lacks 'timestamp_utc' column")
+                o_df["timestamp_utc"] = pd.to_datetime(o_df["timestamp_utc"], utc=True)
+            else:
+                o_df = etl.parse_oulu_csv(o_p)
+            norm_o = pd.DataFrame({"timestamp_unix_s": timestamps_to_unix_s(o_df["timestamp_utc"])})
+            norm_o["delta_n_pct"] = (
+                pd.to_numeric(o_df["delta_n_pct"], errors="coerce").to_numpy(dtype=np.float64)
+                if "delta_n_pct" in o_df.columns
+                else np.nan
+            )
+            norm_o["corrected_cpm"] = (
+                pd.to_numeric(o_df["corrected_cpm"], errors="coerce").to_numpy(dtype=np.float64)
+                if "corrected_cpm" in o_df.columns
+                else np.nan
+            )
+            oulu_frames.append(norm_o)
+
+        o_merged = (
+            pd.concat(oulu_frames, ignore_index=True)
+            .sort_values("timestamp_unix_s")
+            .groupby("timestamp_unix_s", as_index=False)
+            .last()
+            .sort_values("timestamp_unix_s")
+            .reset_index(drop=True)
+        )
+        o_ts = o_merged["timestamp_unix_s"].to_numpy(dtype=np.int64)
+        pos_ou = np.searchsorted(timestamps_unix_s, o_ts)
+        in_rng = pos_ou < n_t
+        pos_ok = pos_ou[in_rng]
+        exact = timestamps_unix_s[pos_ok] == o_ts[in_rng]
+        if np.any(exact):
+            target_idx = pos_ok[exact]
+            ext_oulu = o_merged["delta_n_pct"].to_numpy(dtype=np.float32)[in_rng][exact]
+            cur_oulu = oulu_delta_n_pct[target_idx]
+            oulu_delta_n_pct[target_idx] = np.where(np.isfinite(ext_oulu), ext_oulu, cur_oulu)
+
+            corr_aligned = np.full(n_t, np.nan, dtype=np.float64)
+            corr_vals = o_merged["corrected_cpm"].to_numpy(dtype=np.float64)[in_rng][exact]
+            corr_aligned[target_idx] = corr_vals
+
+            kp_col_all = sw_omni[:, OMNI_COLS.index("kp")].astype(np.float64)
+            for e_i in range(episode_bounds.shape[0]):
+                s_ep, e_ep = int(episode_bounds[e_i, 0]), int(episode_bounds[e_i, 1])
+                corr_ep = corr_aligned[s_ep:e_ep]
+                cur_ep = oulu_delta_n_pct[s_ep:e_ep]
+                fin_corr = np.isfinite(corr_ep)
+                need_fill = (~np.isfinite(cur_ep)) & fin_corr
+                if not bool(np.any(need_fill)):
+                    continue
+
+                kp_ep = kp_col_all[s_ep:e_ep]
+                quiet_kp_mask = fin_corr & np.isfinite(kp_ep) & (kp_ep <= 2.0)
+                if int(np.sum(quiet_kp_mask)) >= min(60, int(np.sum(fin_corr))):
+                    ref_vals = corr_ep[quiet_kp_mask]
+                else:
+                    init_slice = corr_ep[: min(360, corr_ep.size)]
+                    init_fin = init_slice[np.isfinite(init_slice)]
+                    ref_vals = init_fin if init_fin.size > 0 else corr_ep[fin_corr]
+
+                n0 = float(np.median(ref_vals))
+                if math.isfinite(n0) and n0 > 0.0:
+                    ep_delta = (100.0 * (corr_ep - n0) / n0).astype(np.float32)
+                    oulu_delta_n_pct[s_ep:e_ep] = np.where(need_fill, ep_delta, cur_ep)
 
     # 7. Event flags
     events_file_cfg = config.get("events_file")
@@ -761,6 +987,18 @@ def build_extended_dataset(
         "qc_exclusions": config.get("qc_exclusions", {}),
         "events": events_dict or {},
         "baseline_step_warnings": step_warnings,
+        "auto_qc": {
+            "qc_version": str(qc_mod.QC_VERSION),
+            "enabled": enable_auto_qc,
+            "base_overlap_policy": base_overlap_policy,
+            "dedup_resolved": dedup_resolved,
+            "dedup_resolved_count": len(dedup_resolved),
+            "despiked_count": int(auto_qc_despiked_count),
+            "plateau_intervals": all_plateau_intervals,
+            "flatline_intervals": all_flatline_intervals,
+            "baseline_step_events": all_baseline_step_events,
+            "excluded_qc_minutes": int(np.sum(m_valid & auto_qc_excluded)),
+        },
     }
 
     validate_dataset_arrays(arrays, meta)

@@ -934,5 +934,65 @@ def test_cloud_bundle_packer_and_notebooks_valid(
             assert nb_json["nbformat"] == 4
             all_src = "\n".join("".join(c.get("source", [])) for c in nb_json["cells"])
             assert "scripts/train.py" in all_src
+            assert "ml_research_code_bundle.zip" in all_src
+            assert "expected_dataset_sha256" in all_src
             assert "class SpatialSetEncoder" not in all_src
             assert "class PerceiverBottleneckAE" not in all_src
+
+
+def test_cloud_bundle_no_dataset_code_only_and_amp_parity(
+    synthetic_dataset: tuple[dict[str, np.ndarray], dict[str, Any]],
+    tmp_path: Path,
+) -> None:
+    """Verify U4.3 --no-dataset code bundle (< 2 MB, no .npz, valid manifest) and AMP flag CPU parity."""
+    pack_path = ML_ROOT / "scripts" / "pack_for_cloud.py"
+    spec = importlib.util.spec_from_file_location("pack_for_cloud", pack_path)
+    assert spec is not None and spec.loader is not None
+    pack_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pack_mod)
+
+    meta_file = tmp_path / "geomag_ml_ext_syn_v1.meta.json"
+    meta_file.write_text(json.dumps({"dataset_sha256": "deadbeef" * 8}), encoding="utf-8")
+
+    code_zip = tmp_path / "ml_research_code_bundle.zip"
+    summary = pack_mod.build_cloud_bundle(
+        None,
+        code_zip,
+        ml_root=ML_ROOT,
+        include_dataset=False,
+        dataset_meta_path=meta_file,
+        include_tests=True,
+    )
+    assert code_zip.is_file()
+    assert summary["size_mb"] < 2.0
+    assert summary["bundle_mode"] == "code_only"
+    assert summary["expected_dataset_name"] == "geomag_ml_ext_syn_v1.npz"
+    assert summary["expected_dataset_sha256"] == "deadbeef" * 8
+
+    with zipfile.ZipFile(code_zip, "r") as zf:
+        names = set(zf.namelist())
+        assert not any(n.endswith(".npz") for n in names)
+        manifest = json.loads(zf.read("bundle_manifest.json").decode("utf-8"))
+        assert manifest["bundle_mode"] == "code_only"
+        assert manifest["include_dataset"] is False
+        assert manifest["expected_dataset_name"] == "geomag_ml_ext_syn_v1.npz"
+        assert manifest["expected_dataset_sha256"] == "deadbeef" * 8
+
+    # Verify predict_masked(..., use_amp=False vs True) CPU parity on Phase 3 transformers
+    rng = np.random.default_rng(77)
+    x_np = rng.normal(0.0, 1.0, size=(4, 12, 3)).astype(np.float32)
+    obs = np.ones((4, 12), dtype=bool)
+    obs[:, 2] = False
+    tgt = ~obs
+    coords = rng.uniform(35.0, 75.0, size=(12, 4)).astype(np.float32)
+    mlt = rng.uniform(0.0, 24.0, size=(4, 12)).astype(np.float32)
+    tf = rng.normal(0.0, 1.0, size=(4, 4)).astype(np.float32)
+
+    for mdl in (
+        PerceiverBottleneckAE(d_in=9, d_out=3, latent_dim=4, d_model=32, n_enc_layers=1, n_heads=4, d_ff=64),
+        CrossAttentionVirtualMagnetometer(d_in=9, d_out=3, d_model=32, n_enc_layers=1, n_cross_layers=1, n_heads=4, d_ff=64),
+    ):
+        mdl.eval()
+        y_a = mdl.predict_masked(x_np, obs, tgt, time_features=tf, mlt_hours=mlt, station_coords=coords, use_amp=False)
+        y_b = mdl.predict_masked(x_np, obs, tgt, time_features=tf, mlt_hours=mlt, station_coords=coords, use_amp=True)
+        assert np.array_equal(y_a, y_b)

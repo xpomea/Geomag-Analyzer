@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -111,16 +112,15 @@ class MaskGenerator:
             raise ValueError("qc_clean_mask must be a subset of valid_mask.")
         return val, qc, in_tr
 
-    def generate_m1(
+    def iter_m1(
         self,
         valid_mask: np.ndarray,
         qc_clean_mask: np.ndarray,
         in_train_mask: np.ndarray,
-    ) -> list[MaskScenario]:
-        """Leave-one-station-out masks across all active `in_train` stations."""
+    ) -> Iterator[MaskScenario]:
+        """Lazily yield leave-one-station-out M1 scenarios without materializing all N copies at once."""
         val, qc, in_tr = self._validate_eval_inputs(valid_mask, qc_clean_mask, in_train_mask)
         obs_base = val & in_tr[None, :]
-        scenarios: list[MaskScenario] = []
 
         for j in np.flatnonzero(in_tr):
             if not np.any(qc[:, j]):
@@ -133,15 +133,21 @@ class MaskGenerator:
             if not np.any(tgt):
                 continue
             assert_mask_invariants(obs, tgt, val, qc, in_tr, mode_kind="standard")
-            scenarios.append(
-                MaskScenario(
-                    name=f"M1_st{int(j):02d}",
-                    obs_mask=obs,
-                    target_mask=tgt,
-                    meta={"mode": "M1", "station_idx": int(j)},
-                )
+            yield MaskScenario(
+                name=f"M1_st{int(j):02d}",
+                obs_mask=obs,
+                target_mask=tgt,
+                meta={"mode": "M1", "station_idx": int(j)},
             )
-        return scenarios
+
+    def generate_m1(
+        self,
+        valid_mask: np.ndarray,
+        qc_clean_mask: np.ndarray,
+        in_train_mask: np.ndarray,
+    ) -> list[MaskScenario]:
+        """Leave-one-station-out masks across all active `in_train` stations."""
+        return list(self.iter_m1(valid_mask, qc_clean_mask, in_train_mask))
 
     def generate_m2(
         self,

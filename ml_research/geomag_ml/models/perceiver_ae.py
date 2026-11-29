@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import numpy as np
@@ -300,9 +301,10 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
         mlt_hours: np.ndarray | None = None,
         station_coords: np.ndarray | None = None,
         station_dist_km: np.ndarray | None = None,
-        eval_batch_size: int = 512,
+        eval_batch_size: int = 1024,
+        use_amp: bool = True,
     ) -> np.ndarray:
-        """Predict `(T, N, d_out)` at `target_mask` positions in float32 eval mode."""
+        """Predict `(T, N, d_out)` at `target_mask` positions in eval mode (CUDA AMP-ready)."""
         _ = station_dist_km
         if self.d_in != 9:
             raise RuntimeError(
@@ -330,12 +332,18 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
 
         active_q = np.flatnonzero(np.any(tgt_np[active_rows], axis=0))
         device = next(self.parameters()).device
+        amp_enabled = bool(use_amp and device.type == "cuda")
         was_training = self.training
         self.eval()
         bs = max(1, int(eval_batch_size))
 
         try:
             with torch.no_grad():
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+                    if amp_enabled
+                    else contextlib.nullcontext()
+                )
                 coords_t = torch.from_numpy(np.ascontiguousarray(coords_np)).to(device)
                 pair_geom_t = (
                     compute_pair_geometry(coords_t, coords_t).unsqueeze(0)
@@ -361,11 +369,12 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
                     q_coords = build_station_coord_features(
                         q_coords_static, mlt_b[:, q_idx_t], c_time=c_b
                     )
-                    _, mu, _ = self.encode_stats(
-                        obs_tokens, mb, pair_geom=pair_geom_t, station_ids=k_idx_t
-                    )
-                    y_q = self.decode(mu, q_coords).cpu().numpy()
-                    out[rows[:, None], active_q[None, :], :] = y_q
+                    with amp_ctx:
+                        _, mu, _ = self.encode_stats(
+                            obs_tokens, mb, pair_geom=pair_geom_t, station_ids=k_idx_t
+                        )
+                        y_q = self.decode(mu, q_coords)
+                    out[rows[:, None], active_q[None, :], :] = y_q.float().cpu().numpy()
         finally:
             self.train(was_training)
         return out
@@ -378,7 +387,8 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
         time_features: np.ndarray | None = None,
         mlt_hours: np.ndarray | None = None,
         station_coords: np.ndarray | None = None,
-        eval_batch_size: int = 512,
+        eval_batch_size: int = 1024,
+        use_amp: bool = True,
     ) -> np.ndarray:
         """Encode observed network states into deterministic latent trajectories `(T, k)`."""
         _ = time_features
@@ -402,6 +412,7 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
             return np.empty((0, self.latent_dim), dtype=np.float32)
 
         device = next(self.parameters()).device
+        amp_enabled = bool(use_amp and device.type == "cuda")
         was_training = self.training
         self.eval()
         out = np.empty((n_t, self.latent_dim), dtype=np.float32)
@@ -409,6 +420,11 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
 
         try:
             with torch.no_grad():
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+                    if amp_enabled
+                    else contextlib.nullcontext()
+                )
                 coords_t = torch.from_numpy(np.ascontiguousarray(coords_np)).to(device)
                 pair_geom_t = (
                     compute_pair_geometry(coords_t, coords_t).unsqueeze(0)
@@ -423,10 +439,11 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
                     mb = torch.from_numpy(np.ascontiguousarray(obs_np[start:end])).to(device)
                     mlt_b = torch.from_numpy(np.ascontiguousarray(mlt_np[start:end])).to(device)
                     obs_tokens = build_obs_tokens(xb, coords_t, mlt_b, mb)
-                    mu = self.encode_deterministic(
-                        obs_tokens, mb, pair_geom=pair_geom_t, station_ids=k_idx_t
-                    )
-                    out[start:end] = mu.cpu().numpy()
+                    with amp_ctx:
+                        mu = self.encode_deterministic(
+                            obs_tokens, mb, pair_geom=pair_geom_t, station_ids=k_idx_t
+                        )
+                    out[start:end] = mu.float().cpu().numpy()
         finally:
             self.train(was_training)
         return out
@@ -441,7 +458,8 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
         query_mlt: np.ndarray,
         *,
         time_features: np.ndarray | None = None,
-        eval_batch_size: int = 512,
+        eval_batch_size: int = 1024,
+        use_amp: bool = True,
     ) -> np.ndarray:
         """Predict `(T, N_q, d_out)` at arbitrary unseen query coordinates (`N_q` independent of `N_obs`)."""
         x_np = np.asarray(X_obs, dtype=np.float32)
@@ -457,6 +475,7 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
             return np.empty((n_t, n_q, self.d_out), dtype=np.float32)
 
         device = next(self.parameters()).device
+        amp_enabled = bool(use_amp and device.type == "cuda")
         was_training = self.training
         self.eval()
         out = np.empty((n_t, n_q, self.d_out), dtype=np.float32)
@@ -464,6 +483,11 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
 
         try:
             with torch.no_grad():
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+                    if amp_enabled
+                    else contextlib.nullcontext()
+                )
                 oc_t = torch.from_numpy(np.ascontiguousarray(oc_np)).to(device)
                 qc_t = torch.from_numpy(np.ascontiguousarray(qc_np)).to(device)
                 pair_geom_t = (
@@ -486,10 +510,12 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
                     )
                     obs_tokens = build_obs_tokens(xb, oc_t, omb, mb)
                     q_coords = build_station_coord_features(qc_t, qmb, c_time=c_b)
-                    _, mu, _ = self.encode_stats(
-                        obs_tokens, mb, pair_geom=pair_geom_t, station_ids=k_idx_t
-                    )
-                    out[start:end] = self.decode(mu, q_coords).cpu().numpy()
+                    with amp_ctx:
+                        _, mu, _ = self.encode_stats(
+                            obs_tokens, mb, pair_geom=pair_geom_t, station_ids=k_idx_t
+                        )
+                        y_q = self.decode(mu, q_coords)
+                    out[start:end] = y_q.float().cpu().numpy()
         finally:
             self.train(was_training)
         return out

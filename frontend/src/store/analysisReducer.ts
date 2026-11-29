@@ -1,6 +1,7 @@
 import type {
   BandType,
   CacheEntryOut,
+  CatalogResponse,
   CoordFrame,
   CrossComponent,
   EpisodeInfo,
@@ -13,6 +14,8 @@ import type {
 } from "../api/types";
 
 import { recordRecentPair, type RecentPair } from "../utils/recentPairs";
+
+export const PREFERRED_DEFAULT_EPISODE_ID = "storm_20261009_11";
 
 export const DEFAULT_MERIDIONAL_CHAIN = [
   "HRN",
@@ -84,7 +87,7 @@ export interface AnalysisState {
 }
 
 export const INITIAL_ANALYSIS_STATE: AnalysisState = {
-  episodeId: "storm_20261009_11",
+  episodeId: PREFERRED_DEFAULT_EPISODE_ID,
   stationA: "LVV",
   stationB: "BEL",
   recentPairs: [],
@@ -452,4 +455,70 @@ export function getStationBaselineWarning(
     );
   }
   return null;
+}
+
+export function selectEpisodeFromCatalog(
+  episodes: ReadonlyArray<EpisodeInfo>,
+  preferredId?: string | null,
+): EpisodeInfo | null {
+  if (episodes.length === 0) return null;
+  if (preferredId) {
+    const exact = episodes.find((ep) => ep.episode_id === preferredId);
+    if (exact) return exact;
+  }
+  return (
+    episodes.find((ep) => ep.episode_id === PREFERRED_DEFAULT_EPISODE_ID) ??
+    episodes[0]
+  );
+}
+
+export function resolveStationsForCatalog(
+  catalog: Pick<CatalogResponse, "stations" | "availability">,
+  episodeId: string,
+  currentA: string,
+  currentB: string,
+  options?: { preferEpisodeStations?: boolean },
+): { stationA: string; stationB: string; changed: boolean } {
+  const allMags = catalog.stations
+    .filter((st) => st.station_type === "magnetometer")
+    .map((st) => st.iaga_code);
+  if (allMags.length === 0) {
+    return { stationA: currentA, stationB: currentB, changed: false };
+  }
+
+  const allMagSet = new Set(allMags);
+  const epMags = Array.from(
+    new Set(
+      catalog.availability
+        .filter((row) => row.episode_id === episodeId && allMagSet.has(row.station_iaga))
+        .map((row) => row.station_iaga),
+    ),
+  );
+  const epMagSet = new Set(epMags);
+  const pool = epMags.length > 0 ? epMags : allMags;
+  const preferEp = Boolean(options?.preferEpisodeStations) && epMags.length > 0;
+
+  const aValid = allMagSet.has(currentA) && (!preferEp || epMagSet.has(currentA));
+  const bValid = allMagSet.has(currentB) && (!preferEp || epMagSet.has(currentB));
+
+  const nextA = aValid
+    ? currentA
+    : pool.includes("LVV")
+      ? "LVV"
+      : pool[0];
+
+  let nextB: string;
+  if (bValid && nextA !== currentB) {
+    nextB = currentB;
+  } else if (pool.includes("BEL") && nextA !== "BEL") {
+    nextB = "BEL";
+  } else {
+    nextB = pool.find((code) => code !== nextA) ?? nextA;
+  }
+
+  return {
+    stationA: nextA,
+    stationB: nextB,
+    changed: nextA !== currentA || nextB !== currentB,
+  };
 }

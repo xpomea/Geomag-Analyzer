@@ -466,3 +466,147 @@ def test_evaluator_branch_a_eval_split_val_no_leakage(
     )
 
 
+def test_iter_m1_eval_m1_stride_and_save_val_outputs(
+    synthetic_dataset: tuple[dict[str, np.ndarray], dict],
+) -> None:
+    """Verify lazy iter_m1 parity, eval_m1_stride metrics/n_points, Ridge LOO path, and save_val_outputs modes."""
+    from geomag_ml.data.preprocessing import BaselineEstimator
+    from geomag_ml.data.splits import SplitFold, build_station_train_mask
+    from geomag_ml.eval.evaluator import evaluate_model_on_fold
+    from geomag_ml.models.baselines import RidgeSchurBaseline
+
+    arrays, meta = synthetic_dataset
+    codes = meta["station_codes"]
+    val = arrays["M_valid"]
+    qc = arrays["M_qc_clean"]
+    st_train_mask, is_zs_mask = build_station_train_mask(codes, ("BEL", "LVV", "MEA"))
+
+    train_idx = np.arange(0, 300, dtype=np.int64)
+    test_idx = np.arange(300, 600, dtype=np.int64)
+
+    est = BaselineEstimator(mode="temp_train_quiet_proxy", causal_init_minutes=120).fit(
+        arrays, train_idx, station_train_mask=st_train_mask
+    )
+    x_delta = est.transform(
+        arrays["X_raw"],
+        arrays["M_valid"],
+        arrays["episode_idx"],
+        timestamps_unix_s=arrays["timestamps_unix_s"],
+        station_has_baseline=arrays["station_has_baseline"],
+    )
+    in_train = est.in_train_stations_.copy()
+    fold = SplitFold(
+        fold_id=0,
+        protocol="synthetic_u43",
+        train_idx=train_idx,
+        val_idx=train_idx,
+        test_idx=test_idx,
+        train_episodes=(0,),
+        val_episodes=(0,),
+        test_episodes=(1,),
+        station_train_mask=st_train_mask,
+        is_zero_shot_mask=is_zs_mask,
+        in_train_mask=in_train,
+    )
+    gen = MaskGenerator(arrays["station_coords"], arrays["station_dist_km"], seed=42)
+
+    # 1. Lazy iter_m1 matches generate_m1 identically
+    m1_list = gen.generate_m1(val[test_idx], qc[test_idx], in_train)
+    m1_iter = list(gen.iter_m1(val[test_idx], qc[test_idx], in_train))
+    assert len(m1_list) == len(m1_iter)
+    for sa, sb in zip(m1_list, m1_iter, strict=True):
+        assert sa.name == sb.name
+        assert np.array_equal(sa.obs_mask, sb.obs_mask)
+        assert np.array_equal(sa.target_mask, sb.target_mask)
+
+    # 2. RidgeSchur fast M1 LOO path vs manual per-station predict_masked + stride + save_val_outputs
+    ridge = RidgeSchurBaseline(alpha_grid=(1.0,), n_em_iters=5).fit(
+        x_delta, qc, train_idx, in_train
+    )
+    m_full, out_full = evaluate_model_on_fold(
+        ridge,
+        arrays,
+        meta,
+        fold,
+        est,
+        None,
+        gen,
+        eval_split="test",
+        eval_modes=("M1", "M2"),
+        m2_repeats=1,
+        min_obs=4,
+        eval_m1_stride=1,
+        save_val_outputs="full",
+    )
+    m_str5, out_cmp = evaluate_model_on_fold(
+        ridge,
+        arrays,
+        meta,
+        fold,
+        est,
+        None,
+        gen,
+        eval_split="test",
+        eval_modes=("M1", "M2"),
+        m2_repeats=1,
+        min_obs=4,
+        eval_m1_stride=5,
+        save_val_outputs="compact",
+    )
+    _, out_none = evaluate_model_on_fold(
+        ridge,
+        arrays,
+        meta,
+        fold,
+        est,
+        None,
+        gen,
+        eval_split="test",
+        eval_modes=("M1",),
+        eval_m1_stride=5,
+        save_val_outputs="none",
+    )
+
+    assert m_full["eval_m1_stride"] == 1
+    assert m_str5["eval_m1_stride"] == 5
+    n_pts_1 = m_full["eval_masks"]["M1"]["global"]["X"]["n_points"]
+    n_pts_5 = m_str5["eval_masks"]["M1"]["global"]["X"]["n_points"]
+    assert n_pts_5 == int(np.sum(qc[test_idx][::5][:, in_train]))
+    assert n_pts_5 < n_pts_1
+    # M2 is not strided and remains bit-identical
+    assert m_full["eval_masks"]["M2"]["global"]["vector_3d"]["rmse_nT"] == pytest.approx(
+        m_str5["eval_masks"]["M2"]["global"]["vector_3d"]["rmse_nT"], abs=1e-7
+    )
+    assert "y_pred_m1" in out_full
+    assert out_full["y_pred_m1"].shape == (len(test_idx), len(codes), 3)
+    assert "y_pred_m1" not in out_cmp
+    assert out_none == {}
+
+    # 3. Verify compact keeps y_pred_zs when model supports zero_shot, while dropping y_pred_m1
+    class _MockZS:
+        branch = "B"
+        supports_zero_shot = True
+
+        def predict_masked(self, X_work: np.ndarray, obs_mask: np.ndarray, target_mask: np.ndarray, **_: object) -> np.ndarray:
+            _ = obs_mask, target_mask
+            return np.zeros_like(X_work, dtype=np.float32)
+
+    m_zs_cmp, out_zs_cmp = evaluate_model_on_fold(
+        _MockZS(),
+        arrays,
+        meta,
+        fold,
+        est,
+        None,
+        gen,
+        eval_split="test",
+        eval_modes=("M1",),
+        eval_m1_stride=5,
+        save_val_outputs="compact",
+    )
+    assert m_zs_cmp["eval_m1_stride"] == 5
+    assert m_zs_cmp["eval_masks"]["M1"]["global"]["X"]["n_points"] == n_pts_5
+    assert "y_pred_m1" not in out_zs_cmp
+    assert "y_pred_zs" in out_zs_cmp
+
+

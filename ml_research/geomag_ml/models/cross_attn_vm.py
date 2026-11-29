@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import numpy as np
@@ -247,7 +248,8 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
         mlt_hours: np.ndarray | None = None,
         station_coords: np.ndarray | None = None,
         station_dist_km: np.ndarray | None = None,
-        eval_batch_size: int = 512,
+        eval_batch_size: int = 1024,
+        use_amp: bool = True,
     ) -> np.ndarray:
         """Predict `(T, N, d_out)` at `target_mask` positions strictly using ONLY `obs_mask`."""
         _ = station_dist_km
@@ -281,12 +283,18 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
 
         active_q = np.flatnonzero(np.any(tgt_np[active_rows], axis=0))
         device = next(self.parameters()).device
+        amp_enabled = bool(use_amp and device.type == "cuda")
         was_training = self.training
         self.eval()
         bs = max(1, int(eval_batch_size))
 
         try:
             with torch.no_grad():
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+                    if amp_enabled
+                    else contextlib.nullcontext()
+                )
                 coords_t = torch.from_numpy(np.ascontiguousarray(coords_np)).to(device)
                 q_idx_t = torch.from_numpy(np.ascontiguousarray(active_q)).to(
                     device=device, dtype=torch.int64
@@ -321,17 +329,18 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
                         q_coords_static, mlt_b[:, q_idx_t], c_time=c_b
                     )
                     attn_forbidden = build_attn_forbidden(mb, q_idx_t, k_idx_t)
-                    y_q = self.forward(
-                        obs_tokens,
-                        mb,
-                        pair_geom_t,
-                        q_coords,
-                        q_pair_geom_t,
-                        attn_forbidden,
-                        k_station_ids=k_idx_t,
-                        q_station_ids=q_idx_t,
-                    ).cpu().numpy()
-                    out[rows[:, None], active_q[None, :], :] = y_q
+                    with amp_ctx:
+                        y_q = self.forward(
+                            obs_tokens,
+                            mb,
+                            pair_geom_t,
+                            q_coords,
+                            q_pair_geom_t,
+                            attn_forbidden,
+                            k_station_ids=k_idx_t,
+                            q_station_ids=q_idx_t,
+                        )
+                    out[rows[:, None], active_q[None, :], :] = y_q.float().cpu().numpy()
         finally:
             self.train(was_training)
         return out
@@ -346,7 +355,8 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
         query_mlt: np.ndarray,
         *,
         time_features: np.ndarray | None = None,
-        eval_batch_size: int = 512,
+        eval_batch_size: int = 1024,
+        use_amp: bool = True,
     ) -> np.ndarray:
         """Zero-shot predict `(T, N_q, d_out)` at arbitrary query coordinates (`q_station_id = -1`)."""
         x_np = np.asarray(X_obs, dtype=np.float32)
@@ -362,6 +372,7 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
             return np.empty((n_t, n_q, self.d_out), dtype=np.float32)
 
         device = next(self.parameters()).device
+        amp_enabled = bool(use_amp and device.type == "cuda")
         was_training = self.training
         self.eval()
         out = np.empty((n_t, n_q, self.d_out), dtype=np.float32)
@@ -369,6 +380,11 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
 
         try:
             with torch.no_grad():
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+                    if amp_enabled
+                    else contextlib.nullcontext()
+                )
                 oc_t = torch.from_numpy(np.ascontiguousarray(oc_np)).to(device)
                 qc_t = torch.from_numpy(np.ascontiguousarray(qc_np)).to(device)
                 pair_geom_t = (
@@ -398,16 +414,18 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
                     obs_tokens = build_obs_tokens(xb, oc_t, omb, mb)
                     q_coords = build_station_coord_features(qc_t, qmb, c_time=c_b)
                     attn_forbidden = build_attn_forbidden(mb, q_idx_t, k_idx_t)
-                    out[start:end] = self.forward(
-                        obs_tokens,
-                        mb,
-                        pair_geom_t,
-                        q_coords,
-                        q_pair_geom_t,
-                        attn_forbidden,
-                        k_station_ids=k_idx_t,
-                        q_station_ids=q_idx_t,
-                    ).cpu().numpy()
+                    with amp_ctx:
+                        y_q = self.forward(
+                            obs_tokens,
+                            mb,
+                            pair_geom_t,
+                            q_coords,
+                            q_pair_geom_t,
+                            attn_forbidden,
+                            k_station_ids=k_idx_t,
+                            q_station_ids=q_idx_t,
+                        )
+                    out[start:end] = y_q.float().cpu().numpy()
         finally:
             self.train(was_training)
         return out

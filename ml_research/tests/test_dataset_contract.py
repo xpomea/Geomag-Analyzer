@@ -550,3 +550,255 @@ def test_extended_loaders_dir_expansion_solar1_csv_and_missing_base(
     bad_ev_cfg = dict(cfg, events_file=str(tmp_path / "missing_events.yaml"))
     with pytest.raises(FileNotFoundError):
         build_extended_dataset(bad_ev_cfg, repo_root=tmp_path)
+
+
+def test_extended_keep_base_prevents_spike_overwrite(
+    synthetic_dataset: tuple[dict[str, np.ndarray], dict],
+    tmp_path: Path,
+) -> None:
+    """Regression test for U4.1/DR6: external raw .min must NOT overwrite clean base_npz on overlapping dates."""
+    base_arrays, base_meta = synthetic_dataset
+    base_npz = tmp_path / "base.npz"
+    save_npz_atomic(base_npz, base_arrays)
+    write_json(base_npz.with_suffix(".meta.json"), base_meta, nan_to_null=True)
+
+    ext_root = tmp_path / "ext_overlap"
+    min_path = ext_root / "intermagnet" / "bel20261004vmin.min"
+    _write_synthetic_iaga2002(
+        min_path,
+        iaga_code="BEL",
+        lat_deg=51.84,
+        lon_deg=20.79,
+        date_str="2026-10-04",
+        base_xyz=(9999.0, 9999.0, 9999.0),
+    )
+    # Inject a +900 nT spike at minute 120 (which overlaps clean base syn_ep0 [0..300))
+    lines = min_path.read_text(encoding="utf-8").splitlines()
+    parts = lines[10 + 120].split()
+    parts[5] = f"{float(parts[5]) + 900.0:8.2f}"
+    lines[10 + 120] = (
+        f"{parts[0]} {parts[1]} {parts[2]}  {parts[3]:>8s}  {parts[4]:>8s}  {parts[5]:>8s}  {parts[6]:>8s}"
+    )
+    min_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    cfg = {
+        "mode": "extended",
+        "tag": "ext_keep_base_v1",
+        "base_npz": str(base_npz),
+        "base_overlap_policy": "keep_base",
+        "external_dir": str(ext_root),
+        "out_dir": str(tmp_path / "out"),
+        "intermagnet_dirs": [str(ext_root / "intermagnet" / "*.min")],
+        "episode_gap_minutes": 60,
+    }
+    out_npz, out_meta_path = build_extended_dataset(cfg, repo_root=tmp_path)
+    arrays, meta = load_ml_dataset(out_npz, validate=True)
+
+    bel_idx = meta["station_codes"].index("BEL")
+    base_bel_idx = base_meta["station_codes"].index("BEL")
+    # First 300 minutes (syn_ep0) must match base_npz bit-for-bit; tail 300..1440 comes from external
+    assert np.array_equal(
+        arrays["X_raw"][:300, bel_idx, :],
+        base_arrays["X_raw"][:300, base_bel_idx, :],
+        equal_nan=True,
+    )
+    assert meta["auto_qc"]["base_overlap_policy"] == "keep_base"
+
+
+def _write_custom_iaga2002(
+    path: Path,
+    *,
+    iaga_code: str,
+    lat_deg: float,
+    lon_deg: float,
+    date_str: str,
+    quality: str,
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    z_arr: np.ndarray,
+    f_arr: np.ndarray,
+) -> None:
+    dtype_label = {
+        "d": "definitive",
+        "q": "quasi-definitive",
+        "p": "provisional",
+        "v": "variation",
+    }[quality]
+    start = datetime.fromisoformat(f"{date_str}T00:00:00+00:00")
+    doy = start.timetuple().tm_yday
+    header = [
+        f" Format                 IAGA-2002                                    |",
+        f" Source of Data         Synthetic Test                               |",
+        f" Station Name           Synthetic {iaga_code:<34}|",
+        f" IAGA Code              {iaga_code:<45}|",
+        f" Geodetic Latitude      {lat_deg:<45.3f}|",
+        f" Geodetic Longitude     {lon_deg:<45.3f}|",
+        f" Elevation              100                                          |",
+        f" Reported               XYZF                                         |",
+        f" Data Type              {dtype_label:<45}|",
+        "DATE       TIME         DOY     XYZ-X     XYZ-Y     XYZ-Z     XYZ-F  |",
+    ]
+    rows = []
+    for m in range(len(x_arr)):
+        dt = start + timedelta(minutes=m)
+        rows.append(
+            f"{dt:%Y-%m-%d} {dt:%H:%M:%S}.000 {doy:03d}  "
+            f"{float(x_arr[m]):8.2f}  {float(y_arr[m]):8.2f}  {float(z_arr[m]):8.2f}  {float(f_arr[m]):8.2f}"
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(header + rows) + "\n", encoding="utf-8")
+
+
+def test_extended_auto_qc_dedup_whitelist_and_native_oulu(
+    synthetic_dataset: tuple[dict[str, np.ndarray], dict],
+    tmp_path: Path,
+) -> None:
+    """Verify run_network_qc (despike, plateau, flatline, baseline step), d>v dedup, whitelist, and native Oulu CSV."""
+    base_arrays, base_meta = synthetic_dataset
+    base_npz = tmp_path / "base.npz"
+    save_npz_atomic(base_npz, base_arrays)
+    write_json(base_npz.with_suffix(".meta.json"), base_meta, nan_to_null=True)
+
+    ext_root = tmp_path / "ext_qc"
+    days = ("2026-12-10", "2026-12-11")
+    # 3 close European stations (BEL, CLF, LVV) + extra non-base station ZZZ (to test station_whitelist)
+    stations = [
+        ("BEL", 51.84, 20.79, (19500.0, 2100.0, 44500.0)),
+        ("CLF", 48.02, 2.26, (21000.0, 400.0, 42500.0)),
+        ("LVV", 49.90, 23.75, (20200.0, 2500.0, 45000.0)),
+        ("ZZZ", 46.00, 14.00, (20500.0, 1000.0, 43500.0)),
+    ]
+    for day_idx, d_str in enumerate(days):
+        compact = d_str.replace("-", "")
+        t_min = np.arange(1440, dtype=np.float64)
+        dx = 5.0 * np.sin(2.0 * np.pi * t_min / 1440.0)
+        dy = 3.0 * np.cos(2.0 * np.pi * t_min / 1440.0)
+        dz = 2.0 * np.sin(4.0 * np.pi * t_min / 1440.0)
+
+        for code, lat, lon, (bx, by, bz) in stations:
+            x = bx + dx
+            y = by + dy
+            z = bz + dz
+            f = np.sqrt(x * x + y * y + z * z)
+
+            if code == "BEL" and day_idx == 0:
+                # 1-min spike at m=200 (must be caught by despiker & cleaned in X_raw)
+                z[200] += 500.0
+                # 25-min F-residual plateau at m=500..525 (Z shifted -150 nT while F stays true)
+                z[500:525] -= 150.0
+                # Also write a lower-quality variation duplicate with a +300 nT offset to verify d > v dedup
+                _write_custom_iaga2002(
+                    ext_root / "intermagnet" / f"bel{compact}vmin.min",
+                    iaga_code="BEL",
+                    lat_deg=lat,
+                    lon_deg=lon,
+                    date_str=d_str,
+                    quality="v",
+                    x_arr=x + 300.0,
+                    y_arr=y,
+                    z_arr=z,
+                    f_arr=f,
+                )
+            elif code == "CLF" and day_idx == 0:
+                # 20-min 3-axis flatline at m=700..720
+                x[700:721] = x[700]
+                y[700:721] = y[700]
+                z[700:721] = z[700]
+                f[700:721] = np.sqrt(x[700] ** 2 + y[700] ** 2 + z[700] ** 2)
+            elif code == "LVV" and day_idx == 1:
+                # +50 nT inter-day baseline step on day 2
+                y = y + 50.0
+                f = np.sqrt(x * x + y * y + z * z)
+
+            _write_custom_iaga2002(
+                ext_root / "intermagnet" / f"{code.lower()}{compact}dmin.min",
+                iaga_code=code,
+                lat_deg=lat,
+                lon_deg=lon,
+                date_str=d_str,
+                quality="d",
+                x_arr=x,
+                y_arr=y,
+                z_arr=z,
+                f_arr=f,
+            )
+
+    # Native SGO Oulu CSV with `#` comments and CorrectedCountRate[cts/min]
+    dec_ts = pd.date_range("2026-12-10T00:00:00Z", "2026-12-11T23:59:00Z", freq="1min", tz="UTC")
+    cpm = np.full(len(dec_ts), 6000.0, dtype=np.float64)
+    cpm[1440:] = 5700.0  # -5% Forbush decrease on day 2
+    oulu_lines = [
+        "# Oulu Neutron Monitor synthetic test",
+        "Timestamp;FractionalDate;UncorrectedCountRate[cts/min];CorrectedCountRate[cts/min];Pressure[mbar]",
+    ]
+    for ts_row, c_val in zip(dec_ts, cpm):
+        oulu_lines.append(
+            f"{ts_row.strftime('%Y-%m-%d %H:%M:%S')};2026.94;{c_val:.1f};{c_val:.1f};1000.0"
+        )
+    oulu_path = ext_root / "oulu" / "OULU_NM_1min_20261210-20261211.csv"
+    oulu_path.parent.mkdir(parents=True, exist_ok=True)
+    oulu_path.write_text("\n".join(oulu_lines) + "\n", encoding="utf-8")
+
+    # Kp <= 2.0 on day 1 only (so Kp quiet baseline equals 6000.0)
+    kp_rows = [
+        {"timestamp_utc": (datetime(2026, 12, 10, tzinfo=UTC) + timedelta(hours=hr)).strftime("%Y-%m-%dT%H:%M:%SZ"), "kp": 1.0}
+        for hr in range(0, 24, 3)
+    ] + [
+        {"timestamp_utc": (datetime(2026, 12, 11, tzinfo=UTC) + timedelta(hours=hr)).strftime("%Y-%m-%dT%H:%M:%SZ"), "kp": 6.0}
+        for hr in range(0, 24, 3)
+    ]
+    kp_path = ext_root / "kp" / "kp_dec.csv"
+    kp_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(kp_rows).to_csv(kp_path, index=False, encoding="utf-8")
+
+    cfg = {
+        "mode": "extended",
+        "tag": "ext_auto_qc_v1",
+        "base_npz": str(base_npz),
+        "base_overlap_policy": "keep_base",
+        "station_whitelist": "from_base",
+        "external_dir": str(ext_root),
+        "out_dir": str(tmp_path / "out"),
+        "intermagnet_dirs": [str(ext_root / "intermagnet")],
+        "kp_files": [str(kp_path)],
+        "oulu_files": [str(oulu_path)],
+        "episode_gap_minutes": 60,
+        "enable_auto_qc": True,
+    }
+    out_npz, out_meta_path = build_extended_dataset(cfg, repo_root=tmp_path)
+    arrays, meta = load_ml_dataset(out_npz, validate=True)
+
+    # 1. station_whitelist="from_base" excludes ZZZ and keeps N=12
+    assert "ZZZ" not in meta["station_codes"]
+    assert meta["station_codes"] == base_meta["station_codes"]
+    assert set(arrays.keys()) == set(NPZ_DTYPE_SPEC.keys())
+
+    codes = meta["station_codes"]
+    bel_idx = codes.index("BEL")
+    clf_idx = codes.index("CLF")
+    lvv_idx = codes.index("LVV")
+
+    # 2. Deduplication selected 'd' over 'v' (BEL X on day 1 is ~19500, NOT ~19800)
+    auto_qc = meta["auto_qc"]
+    assert auto_qc["qc_version"] == "1.0.0"
+    assert auto_qc["dedup_resolved_count"] == 1
+    assert auto_qc["dedup_resolved"][0]["selected_quality"] == "d"
+    assert abs(float(arrays["X_raw"][600, bel_idx, 0]) - 19500.0) < 10.0
+
+    # 3. 1-min spike on BEL (global idx 600 + 200 = 800) despiked & cleaned
+    assert bool(arrays["M_despiked"][800, bel_idx])
+    assert abs(float(arrays["X_raw"][800, bel_idx, 2]) - 44500.0) < 10.0
+    assert auto_qc["despiked_count"] >= 1
+
+    # 4. 25-min plateau on BEL (600+500..600+525), 20-min flatline on CLF (600+700..600+721), step on LVV day 2 (2040..)
+    assert not np.any(arrays["M_qc_clean"][1100:1125, bel_idx])
+    assert not np.any(arrays["M_qc_clean"][1300:1321, clf_idx])
+    assert not np.any(arrays["M_qc_clean"][2040:3480, lvv_idx])
+    assert len(auto_qc["plateau_intervals"]) >= 1
+    assert len(auto_qc["flatline_intervals"]) >= 1
+    assert len(auto_qc["baseline_step_events"]) >= 1
+    assert auto_qc["excluded_qc_minutes"] > 0
+
+    # 5. Native Oulu CSV normalized against Kp <= 2.0 quiet baseline (6000 cpm)
+    assert np.allclose(arrays["oulu_delta_n_pct"][600:2040], 0.0, atol=1e-4)
+    assert np.allclose(arrays["oulu_delta_n_pct"][2040:], -5.0, atol=1e-4)

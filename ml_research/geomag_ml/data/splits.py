@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Sequence
+from datetime import UTC, datetime
+from typing import Any, Mapping, Sequence
 
 import numpy as np
+import pandas as pd
 
-from geomag_ml.data.schema import EVENT_FLAG_ECLIPSE, EVENT_FLAG_SPE
+from geomag_ml.data.schema import (
+    EVENT_FLAG_ECLIPSE,
+    EVENT_FLAG_QUIET,
+    EVENT_FLAG_SPE,
+    EVENT_FLAG_STORM,
+    OMNI_COLS,
+)
 
 DEFAULT_ZERO_SHOT_STATIONS: tuple[str, ...] = ("LVV", "BEL", "MEA")
 MIN_PURGE_GAP_MIN: int = 1440  # 24 hours in minutes
@@ -287,6 +295,53 @@ def _filter_far_from_reference(
     return candidate_idx[min_dist >= int(min_gap_sec)].astype(np.int64)
 
 
+def _parse_range_bound_unix_s(val: str | int | float | datetime, *, is_end: bool) -> int:
+    """Parse date ('YYYY-MM-DD'), ISO UTC timestamp, or Unix seconds into int64 seconds."""
+    if isinstance(val, (int, np.integer)) and not isinstance(val, bool):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) == 10 and s[4] == "-" and s[7] == "-":
+            base = pd.Timestamp(f"{s}T00:00:00Z")
+            t_s = int(base.timestamp())
+            return t_s + 86_399 if is_end else t_s
+    ts = pd.Timestamp(val)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    return int(ts.timestamp())
+
+
+def _indices_from_split_ranges(
+    ts: np.ndarray,
+    ranges: Sequence[Sequence[Any]],
+    split_name: str,
+) -> np.ndarray:
+    """Select sorted unique indices inside inclusive `(start, end)` UTC intervals."""
+    if not ranges:
+        raise ValueError(f"split_ranges[{split_name!r}] must be non-empty.")
+    mask = np.zeros(ts.shape[0], dtype=bool)
+    for item in ranges:
+        if len(item) != 2:
+            raise ValueError(
+                f"Each interval in split_ranges[{split_name!r}] must be (start, end), got {item!r}."
+            )
+        t0 = _parse_range_bound_unix_s(item[0], is_end=False)
+        t1 = _parse_range_bound_unix_s(item[1], is_end=True)
+        if t0 > t1:
+            raise ValueError(
+                f"Invalid interval in split_ranges[{split_name!r}]: start {item[0]!r} > end {item[1]!r}."
+            )
+        mask |= (ts >= t0) & (ts <= t1)
+    idx = np.flatnonzero(mask).astype(np.int64)
+    if idx.size == 0:
+        raise ValueError(f"split_ranges[{split_name!r}] matched 0 timestamps in dataset.")
+    return idx
+
+
 def build_block_temporal_split(
     dataset: dict[str, np.ndarray],
     meta: dict[str, Any] | None = None,
@@ -294,6 +349,12 @@ def build_block_temporal_split(
     train_frac: float = 0.60,
     val_frac: float = 0.20,
     test_frac: float = 0.20,
+    split_ranges: Mapping[str, Sequence[Sequence[Any]]] | None = None,
+    require_storm_and_quiet_in_all: bool = False,
+    min_quiet_minutes: int = 1440,
+    min_storm_minutes: int = 720,
+    quiet_kp_max: float = 2.0,
+    storm_kp_min: float = 5.0,
     purge_gap_min: int = MIN_PURGE_GAP_MIN,
     zero_shot_stations: Sequence[str] | None = None,
     min_train_points: int = 60,
@@ -304,10 +365,6 @@ def build_block_temporal_split(
         raise ValueError(
             f"purge_gap_min={purge_gap_min} violates minimum {MIN_PURGE_GAP_MIN} minutes (R3)."
         )
-    if train_frac <= 0.0 or val_frac <= 0.0 or test_frac <= 0.0:
-        raise ValueError("train_frac, val_frac, and test_frac must all be positive.")
-    if abs((train_frac + val_frac + test_frac) - 1.0) > 1e-6:
-        raise ValueError("train_frac + val_frac + test_frac must sum to 1.0.")
 
     ts = dataset["timestamps_unix_s"].astype(np.int64)
     ep_idx = dataset["episode_idx"].astype(np.int64)
@@ -318,36 +375,64 @@ def build_block_temporal_split(
 
     purge_sec = int(purge_gap_min) * 60
     half_purge_sec = purge_sec // 2
-
-    n_tr_end = int(round(n_t * float(train_frac)))
-    n_va_end = int(round(n_t * float(train_frac + val_frac)))
-    n_tr_end = max(1, min(n_t - 2, n_tr_end))
-    n_va_end = max(n_tr_end + 1, min(n_t - 1, n_va_end))
-
-    raw_train = np.arange(0, n_tr_end, dtype=np.int64)
-    raw_val = np.arange(n_tr_end, n_va_end, dtype=np.int64)
-    raw_test = np.arange(n_va_end, n_t, dtype=np.int64)
-
-    # All eclipse & SPE timestamps are strictly pinned to test.
     special_idx = np.flatnonzero((ev & (EVENT_FLAG_ECLIPSE | EVENT_FLAG_SPE)) != 0).astype(np.int64)
-    test_idx = np.unique(np.concatenate([raw_test, special_idx])).astype(np.int64)
 
-    # Remove test indices and their purge neighborhood from train & val candidates.
-    train_cand = np.setdiff1d(raw_train, test_idx, assume_unique=True)
-    val_cand = np.setdiff1d(raw_val, test_idx, assume_unique=True)
+    if split_ranges is not None:
+        expected_keys = {"train", "val", "test"}
+        actual_keys = set(split_ranges.keys())
+        if actual_keys != expected_keys:
+            raise ValueError(
+                f"split_ranges must have exact keys {sorted(expected_keys)}, got {sorted(actual_keys)}."
+            )
+        raw_train = _indices_from_split_ranges(ts, split_ranges["train"], "train")
+        raw_val = _indices_from_split_ranges(ts, split_ranges["val"], "val")
+        raw_test = _indices_from_split_ranges(ts, split_ranges["test"], "test")
+        if (
+            np.intersect1d(raw_train, raw_val).size > 0
+            or np.intersect1d(raw_train, raw_test).size > 0
+            or np.intersect1d(raw_val, raw_test).size > 0
+        ):
+            raise ValueError("Explicit split_ranges for train, val, and test must be pairwise disjoint.")
 
-    train_cand = _filter_far_from_reference(ts, train_cand, test_idx, purge_sec)
-    val_cand = _filter_far_from_reference(ts, val_cand, test_idx, purge_sec)
-
-    # Symmetrically trim the train/val boundary before exact distance filtering.
-    t_cut_tr_va = int(ts[n_tr_end])
-    train_sym = train_cand[ts[train_cand] <= (t_cut_tr_va - half_purge_sec)]
-    if train_sym.size > 0:
-        train_idx = train_sym
+        test_idx = np.unique(np.concatenate([raw_test, special_idx])).astype(np.int64)
+        train_cand = np.setdiff1d(raw_train, test_idx, assume_unique=True)
+        val_cand = np.setdiff1d(raw_val, test_idx, assume_unique=True)
+        train_idx = _filter_far_from_reference(ts, train_cand, test_idx, purge_sec)
+        val_idx = _filter_far_from_reference(ts, val_cand, test_idx, purge_sec)
     else:
-        train_idx = train_cand
+        if train_frac <= 0.0 or val_frac <= 0.0 or test_frac <= 0.0:
+            raise ValueError("train_frac, val_frac, and test_frac must all be positive.")
+        if abs((train_frac + val_frac + test_frac) - 1.0) > 1e-6:
+            raise ValueError("train_frac + val_frac + test_frac must sum to 1.0.")
 
-    val_idx = _filter_far_from_reference(ts, val_cand, train_idx, purge_sec)
+        n_tr_end = int(round(n_t * float(train_frac)))
+        n_va_end = int(round(n_t * float(train_frac + val_frac)))
+        n_tr_end = max(1, min(n_t - 2, n_tr_end))
+        n_va_end = max(n_tr_end + 1, min(n_t - 1, n_va_end))
+
+        raw_train = np.arange(0, n_tr_end, dtype=np.int64)
+        raw_val = np.arange(n_tr_end, n_va_end, dtype=np.int64)
+        raw_test = np.arange(n_va_end, n_t, dtype=np.int64)
+
+        # All eclipse & SPE timestamps are strictly pinned to test.
+        test_idx = np.unique(np.concatenate([raw_test, special_idx])).astype(np.int64)
+
+        # Remove test indices and their purge neighborhood from train & val candidates.
+        train_cand = np.setdiff1d(raw_train, test_idx, assume_unique=True)
+        val_cand = np.setdiff1d(raw_val, test_idx, assume_unique=True)
+
+        train_cand = _filter_far_from_reference(ts, train_cand, test_idx, purge_sec)
+        val_cand = _filter_far_from_reference(ts, val_cand, test_idx, purge_sec)
+
+        # Symmetrically trim the train/val boundary before exact distance filtering.
+        t_cut_tr_va = int(ts[n_tr_end])
+        train_sym = train_cand[ts[train_cand] <= (t_cut_tr_va - half_purge_sec)]
+        if train_sym.size > 0:
+            train_idx = train_sym
+        else:
+            train_idx = train_cand
+
+        val_idx = _filter_far_from_reference(ts, val_cand, train_idx, purge_sec)
 
     validate_split_temporal_gap(
         ts,
@@ -357,6 +442,27 @@ def build_block_temporal_split(
         min_gap_sec=purge_sec,
         event_flags=ev,
     )
+
+    if require_storm_and_quiet_in_all:
+        quiet_mask = (ev & EVENT_FLAG_QUIET) != 0
+        storm_mask = (ev & EVENT_FLAG_STORM) != 0
+        if "sw_omni" in dataset and dataset["sw_omni"] is not None:
+            kp_col = np.asarray(dataset["sw_omni"][:, OMNI_COLS.index("kp")], dtype=np.float64)
+            kp_fin = np.isfinite(kp_col)
+            quiet_mask = quiet_mask | (kp_fin & (kp_col <= float(quiet_kp_max)))
+            storm_mask = storm_mask | (kp_fin & (kp_col >= float(storm_kp_min)))
+
+        for split_name, idx_arr in (("train", train_idx), ("val", val_idx), ("test", test_idx)):
+            n_q = int(np.sum(quiet_mask[idx_arr]))
+            n_s = int(np.sum(storm_mask[idx_arr]))
+            if n_q < int(min_quiet_minutes):
+                raise ValueError(
+                    f"Split {split_name!r} has only {n_q} quiet minutes (< required min_quiet_minutes={min_quiet_minutes})."
+                )
+            if n_s < int(min_storm_minutes):
+                raise ValueError(
+                    f"Split {split_name!r} has only {n_s} storm minutes (< required min_storm_minutes={min_storm_minutes})."
+                )
 
     st_train_mask, is_zs_mask = _resolve_station_masks(n_st, meta, zero_shot_stations)
     in_train = _compute_effective_in_train(

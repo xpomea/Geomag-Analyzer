@@ -261,6 +261,32 @@ export const StationMapPanel: React.FC<StationMapPanelProps> = ({
     return catalog.stations.filter((s) => s.station_type === "magnetometer");
   }, [catalog]);
 
+  const europeCount = useMemo(
+    () => magnetometers.filter((s) => s.region.toLowerCase() === "europe").length,
+    [magnetometers],
+  );
+  const canadaCount = useMemo(
+    () => magnetometers.filter((s) => s.region.toLowerCase() === "canada").length,
+    [magnetometers],
+  );
+  const regionPresetLabel = useCallback(
+    (key: MapRegionPreset): string => {
+      if (key === "all") {
+        return magnetometers.length > 0
+          ? `All Stations (${magnetometers.length})`
+          : MAP_REGION_PRESETS.all.label;
+      }
+      if (key === "europe") {
+        return europeCount > 0 ? `Europe (${europeCount})` : MAP_REGION_PRESETS.europe.label;
+      }
+      if (key === "canada") {
+        return canadaCount > 0 ? `Canada (${canadaCount})` : MAP_REGION_PRESETS.canada.label;
+      }
+      return MAP_REGION_PRESETS[key].label;
+    },
+    [magnetometers.length, europeCount, canadaCount],
+  );
+
   const ouluMeta = useMemo(
     () => catalog?.stations.find((s) => s.station_type === "neutron_monitor") ?? null,
     [catalog],
@@ -651,7 +677,10 @@ export const StationMapPanel: React.FC<StationMapPanelProps> = ({
           width: w,
           height: h,
           theme,
-          title: `GeoMag Analyzer — 49-Station Polarization Map (${state.episodeId})`,
+          title:
+            magnetometers.length > 0
+              ? `GeoMag Analyzer — ${magnetometers.length}-Station Polarization Map (${state.episodeId})`
+              : `GeoMag Analyzer — Station Polarization Map (${state.episodeId})`,
           caption,
           graticulePathD,
           landPathsD,
@@ -1008,7 +1037,7 @@ export const StationMapPanel: React.FC<StationMapPanelProps> = ({
                     setViewport({ zoom: 1, panX: 0, panY: 0 });
                   }}
                 >
-                  {MAP_REGION_PRESETS[key].label}
+                  {regionPresetLabel(key)}
                 </button>
               ))}
             </div>
@@ -1208,7 +1237,7 @@ export const StationMapPanel: React.FC<StationMapPanelProps> = ({
               height={mapHeight}
               viewBox={`0 0 ${stageWidth} ${mapHeight}`}
               role="img"
-              aria-label="Interactive map of 49 INTERMAGNET geomagnetic observatories"
+              aria-label={`Interactive map of ${magnetometers.length} INTERMAGNET geomagnetic observatories`}
             >
               <defs>
                 <clipPath id="live-map-clip">

@@ -46,15 +46,41 @@ def _get_recon_val(
     return float(val)
 
 
+def _matches_sha(actual_sha: Any, filter_sha: str | None) -> bool:
+    if not filter_sha:
+        return True
+    if actual_sha is None:
+        return False
+    a = str(actual_sha).strip().lower()
+    f = str(filter_sha).strip().lower()
+    return a == f or (len(f) < len(a) and a.startswith(f))
+
+
+def _matches_dataset_tag(cfg: dict[str, Any], run_name: str, filter_tag: str | None) -> bool:
+    if not filter_tag:
+        return True
+    f = str(filter_tag).strip().lower()
+    if not f:
+        return True
+    explicit = str(cfg.get("dataset_tag", "")).strip().lower()
+    if explicit:
+        return explicit == f
+    return f"_{f}_" in run_name.lower() or f in str(cfg.get("dataset_path", "")).lower()
+
+
 def _discover_runs(
     artifacts_dir: Path,
     *,
     phases: tuple[str, ...] = ("phase1", "phase2"),
+    dataset_sha: str | None = None,
+    dataset_tag: str | None = None,
+    protocol: str | None = None,
 ) -> tuple[dict[tuple[str, str, str], dict[int, dict[str, Any]]], str | None, str | None]:
     """Scan `artifacts_dir` for complete non-smoke Phase 1/2 runs, validating shared SHA and protocol."""
     candidates: dict[tuple[str, str, str, int], tuple[str, dict[str, Any]]] = {}
     ref_sha: str | None = None
     ref_proto: str | None = None
+    proto_filter = str(protocol).strip().lower() if protocol else None
 
     for run_dir in sorted(artifacts_dir.iterdir()):
         if not run_dir.is_dir():
@@ -73,6 +99,13 @@ def _discover_runs(
 
         sha = cfg.get("dataset_sha256")
         proto = cfg.get("split_protocol")
+        if not _matches_sha(sha, dataset_sha):
+            continue
+        if not _matches_dataset_tag(cfg, run_dir.name, dataset_tag):
+            continue
+        if proto_filter is not None and str(proto or "").strip().lower() != proto_filter:
+            continue
+
         if ref_sha is None:
             ref_sha = sha
             ref_proto = proto
@@ -252,17 +285,30 @@ def _compare_pair_rmse(
 def build_phase2_gate_report(
     artifacts_dir: Path,
     *,
-    expected_folds: int = 4,
+    expected_folds: int | None = None,
+    dataset_sha: str | None = None,
+    dataset_tag: str | None = None,
+    protocol: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate Phase 1 & Phase 2 runs and compute Gate comparisons + compression price."""
-    grouped, ref_sha, ref_proto = _discover_runs(artifacts_dir)
+    grouped, ref_sha, ref_proto = _discover_runs(
+        artifacts_dir,
+        dataset_sha=dataset_sha,
+        dataset_tag=dataset_tag,
+        protocol=protocol,
+    )
     if not grouped:
         raise FileNotFoundError(f"No Phase 1 or Phase 2 artifacts found in {artifacts_dir}.")
+
+    if expected_folds is None:
+        resolved_folds = 1 if str(ref_proto or "").strip().lower() == "block_temporal" else 4
+    else:
+        resolved_folds = int(expected_folds)
 
     summaries: dict[str, dict[str, Any]] = {}
     for (phase, branch, tag), f_map in sorted(grouped.items()):
         summaries[f"{phase}:{branch}:{tag}"] = _summarize_model_group(
-            f_map, expected_folds=expected_folds
+            f_map, expected_folds=resolved_folds
         )
 
     # Identify key reference models (standard baseless_policy=="train_quiet_proxy", zero_shot==False)
@@ -349,7 +395,7 @@ def build_phase2_gate_report(
 
     # Gate checks
     gate_summary: dict[str, Any] = {
-        "expected_folds": int(expected_folds),
+        "expected_folds": int(resolved_folds),
         "branch_a_configs_complete": all(
             len(v["missing_folds"]) == 0 for v in branch_a_ablations.values()
         )
@@ -480,8 +526,26 @@ def main() -> None:
     parser.add_argument(
         "--expected-folds",
         type=int,
-        default=4,
-        help="Expected number of CV folds per model tag.",
+        default=None,
+        help="Expected number of CV folds per model tag (auto: 1 for block_temporal, 4 for looe_4fold).",
+    )
+    parser.add_argument(
+        "--dataset-sha",
+        type=str,
+        default=None,
+        help="Filter runs by dataset_sha256 (exact or prefix match).",
+    )
+    parser.add_argument(
+        "--dataset-tag",
+        type=str,
+        default=None,
+        help="Filter runs by dataset_tag (e.g. 'oct2026' or 'ext2025').",
+    )
+    parser.add_argument(
+        "--protocol",
+        type=str,
+        default=None,
+        help="Filter runs by split_protocol (e.g. 'looe_4fold' or 'block_temporal').",
     )
     args = parser.parse_args()
 
@@ -490,7 +554,10 @@ def main() -> None:
 
     report = build_phase2_gate_report(
         artifacts_dir,
-        expected_folds=int(args.expected_folds),
+        expected_folds=args.expected_folds,
+        dataset_sha=args.dataset_sha,
+        dataset_tag=args.dataset_tag,
+        protocol=args.protocol,
     )
     write_json(out_path, report, nan_to_null=False)
     print_gate_summary(report)

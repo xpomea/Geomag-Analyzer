@@ -30,7 +30,7 @@ export interface RegionPresetConfig {
 export const MAP_REGION_PRESETS: Record<MapRegionPreset, RegionPresetConfig> = {
   all: {
     id: "all",
-    label: "All 49 (153°)",
+    label: "All Stations",
     rotateLon: 47,
     centerLat: 56,
     parallels: [38, 68],
@@ -39,7 +39,7 @@ export const MAP_REGION_PRESETS: Record<MapRegionPreset, RegionPresetConfig> = {
   },
   europe: {
     id: "europe",
-    label: "Europe (37)",
+    label: "Europe",
     rotateLon: -7,
     centerLat: 53,
     parallels: [38, 68],
@@ -57,7 +57,7 @@ export const MAP_REGION_PRESETS: Record<MapRegionPreset, RegionPresetConfig> = {
   },
   canada: {
     id: "canada",
-    label: "Canada (12)",
+    label: "Canada",
     rotateLon: 90,
     centerLat: 59,
     parallels: [46, 70],

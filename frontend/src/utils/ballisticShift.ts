@@ -199,6 +199,15 @@ export function applySolar1Shift(
     smoothWindowMin?: number;
   } = {},
 ): ShiftedSolar1Output {
+  if (rawSolar1.available === false) {
+    return {
+      solar1: rawSolar1,
+      meanDelayMin: 0,
+      minDelayMin: 0,
+      maxDelayMin: 0,
+    };
+  }
+
   const n = rawSolar1.timestamps_utc.length;
   const refDistanceKm = options.refDistanceKm ?? rawSolar1.ref_distance_km ?? 1_400_000;
   const smoothWindowMin = options.smoothWindowMin ?? 31;
@@ -208,6 +217,7 @@ export function applySolar1Shift(
     return {
       solar1: {
         ...rawSolar1,
+        available: rawSolar1.available ?? true,
         shift_mode: "l1_raw",
         time_frame: "L1",
       },
@@ -282,6 +292,7 @@ export function applySolar1Shift(
 
   return {
     solar1: {
+      available: rawSolar1.available ?? true,
       timestamps_utc: rawSolar1.timestamps_utc,
       time_frame: `L1_shifted_${mode}`,
       shift_mode: mode,

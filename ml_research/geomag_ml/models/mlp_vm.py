@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 import numpy as np
@@ -78,7 +79,8 @@ class MaskedWideMLP(nn.Module, BaseGeomagModel):
         mlt_hours: np.ndarray | None = None,
         station_coords: np.ndarray | None = None,
         station_dist_km: np.ndarray | None = None,
-        eval_batch_size: int = 1024,
+        eval_batch_size: int = 2048,
+        use_amp: bool = True,
     ) -> np.ndarray:
         """Predict scaled `(T, N, 3)` field in eval mode using ONLY `obs_mask` entries."""
         _ = (target_mask, time_features, mlt_hours, station_coords, station_dist_km)
@@ -93,18 +95,26 @@ class MaskedWideMLP(nn.Module, BaseGeomagModel):
             return np.empty((0, n_st, 3), dtype=np.float32)
 
         device = next(self.parameters()).device
+        amp_enabled = bool(use_amp and device.type == "cuda")
         was_training = self.training
         self.eval()
         out = np.empty((n_t, n_st, 3), dtype=np.float32)
         bs = max(1, int(eval_batch_size))
         try:
             with torch.no_grad():
+                amp_ctx = (
+                    torch.amp.autocast("cuda", dtype=torch.float16, enabled=True)
+                    if amp_enabled
+                    else contextlib.nullcontext()
+                )
                 for start in range(0, n_t, bs):
                     end = min(n_t, start + bs)
                     xb = torch.from_numpy(np.ascontiguousarray(x_np[start:end])).to(device)
                     mb = torch.from_numpy(np.ascontiguousarray(obs_np[start:end])).to(device)
                     u = build_mlp_flat_input(xb, mb)
-                    out[start:end] = self.forward(u).reshape(end - start, n_st, 3).cpu().numpy()
+                    with amp_ctx:
+                        y_hat = self.forward(u)
+                    out[start:end] = y_hat.float().reshape(end - start, n_st, 3).cpu().numpy()
         finally:
             self.train(was_training)
         return out

@@ -1,13 +1,16 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
   Compass,
   Info,
   Layers,
+  Plus,
   Sliders,
   Sun,
+  Trash2,
 } from "lucide-react";
+import { ApiError } from "../../api/client";
 import type {
   BandType,
   CoordFrame,
@@ -17,8 +20,10 @@ import type {
   SpectrumType,
 } from "../../api/types";
 import { useAnalysis } from "../../store/AnalysisContext";
+import { resolveStationsForCatalog } from "../../store/analysisReducer";
 import { isSameUnorderedPair } from "../../utils/recentPairs";
 import { DraftNullableNumberInput, DraftNumberInput } from "./DraftNumberInput";
+import { ImportEpisodeModal } from "./ImportEpisodeModal";
 
 const METHOD_SHORT_LABELS: Record<PolarizationMethod, string> = {
   welch: "Welch",
@@ -35,9 +40,16 @@ export const ControlSidebar: React.FC = React.memo(() => {
     activeEpisode,
     stationMetaMap,
     stationAvailabilityMap,
+    rawSpaceWeather,
     shiftedSolar1,
     baselineWarning,
+    removeCustomEpisode,
   } = useAnalysis();
+
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingEpisode, setDeletingEpisode] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const magnetometers = useMemo(() => {
     if (!catalog) return [];
@@ -50,6 +62,14 @@ export const ControlSidebar: React.FC = React.memo(() => {
   );
   const canadaMags = useMemo(
     () => magnetometers.filter((s) => s.region.toLowerCase() === "canada"),
+    [magnetometers],
+  );
+  const otherMags = useMemo(
+    () =>
+      magnetometers.filter((s) => {
+        const reg = s.region.toLowerCase();
+        return reg !== "europe" && reg !== "canada";
+      }),
     [magnetometers],
   );
 
@@ -68,8 +88,27 @@ export const ControlSidebar: React.FC = React.memo(() => {
   const stationAMeta = stationMetaMap.get(state.stationA);
   const stationBMeta = stationMetaMap.get(state.stationB);
   const isVariantB = state.method.startsWith("variant_b");
+  const isSolar1Available =
+    rawSpaceWeather !== null
+      ? rawSpaceWeather.solar1.available !== false
+      : activeEpisode?.solar1_available !== false;
+
+  const handleConfirmDelete = async () => {
+    if (!activeEpisode || activeEpisode.source !== "custom" || deletingEpisode) return;
+    setDeletingEpisode(true);
+    setDeleteError(null);
+    try {
+      await removeCustomEpisode?.(activeEpisode.episode_id);
+      setConfirmDeleteOpen(false);
+    } catch (err) {
+      setDeleteError(err instanceof ApiError ? err.detail : (err as Error).message);
+    } finally {
+      setDeletingEpisode(false);
+    }
+  };
 
   return (
+    <>
     <aside className="sidebar">
       <section className="sidebar-section">
         <div className="sidebar-heading">
@@ -77,22 +116,70 @@ export const ControlSidebar: React.FC = React.memo(() => {
           <Compass size={13} />
         </div>
 
-        <label className="field-label">
-          <span>Episode</span>
+        <div className="field-label">
+          <div className="episode-label-row">
+            <label htmlFor="sidebar-episode-select">Episode</label>
+            <div className="episode-action-btns">
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="open-import-episode-btn"
+                onClick={() => setImportModalOpen(true)}
+                title="Import local INTERMAGNET .min files (100% offline)"
+              >
+                <Plus size={11} />
+                <span>Import</span>
+              </button>
+              {activeEpisode?.source === "custom" && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  data-testid="delete-custom-episode-btn"
+                  onClick={() => {
+                    setDeleteError(null);
+                    setConfirmDeleteOpen(true);
+                  }}
+                  title={`Delete custom episode ${activeEpisode.episode_id}`}
+                >
+                  <Trash2 size={11} />
+                  <span>Delete</span>
+                </button>
+              )}
+            </div>
+          </div>
           <select
+            id="sidebar-episode-select"
             value={state.episodeId}
             onChange={(e) => {
               const ep = catalog?.episodes.find((x) => x.episode_id === e.target.value) ?? null;
               dispatch({ type: "SET_EPISODE", episodeId: e.target.value, episode: ep });
+              if (catalog && ep) {
+                const resolved = resolveStationsForCatalog(
+                  catalog,
+                  ep.episode_id,
+                  state.stationA,
+                  state.stationB,
+                  { preferEpisodeStations: ep.source === "custom" },
+                );
+                if (resolved.changed) {
+                  dispatch({
+                    type: "SET_PAIR",
+                    stationA: resolved.stationA,
+                    stationB: resolved.stationB,
+                    recordRecent: false,
+                  });
+                }
+              }
             }}
           >
             {(catalog?.episodes ?? []).map((ep) => (
               <option key={ep.episode_id} value={ep.episode_id}>
                 {ep.label} · {ep.n_days}d {ep.omni_available ? "[OMNI]" : "[no OMNI]"}
+                {ep.source === "custom" ? " [Custom]" : ""}
               </option>
             ))}
           </select>
-        </label>
+        </div>
 
         {activeEpisode && !activeEpisode.omni_available && (
           <div className="hint-text" style={{ color: "var(--warn)" }}>
@@ -112,6 +199,11 @@ export const ControlSidebar: React.FC = React.memo(() => {
             <optgroup label="Canada">
               {canadaMags.map((s) => renderStationOption(s.iaga_code, s.station_name, s.has_baseline))}
             </optgroup>
+            {otherMags.length > 0 && (
+              <optgroup label="Other">
+                {otherMags.map((s) => renderStationOption(s.iaga_code, s.station_name, s.has_baseline))}
+              </optgroup>
+            )}
           </select>
         </label>
 
@@ -127,6 +219,11 @@ export const ControlSidebar: React.FC = React.memo(() => {
             <optgroup label="Canada">
               {canadaMags.map((s) => renderStationOption(s.iaga_code, s.station_name, s.has_baseline))}
             </optgroup>
+            {otherMags.length > 0 && (
+              <optgroup label="Other">
+                {otherMags.map((s) => renderStationOption(s.iaga_code, s.station_name, s.has_baseline))}
+              </optgroup>
+            )}
           </select>
         </label>
 
@@ -359,6 +456,7 @@ export const ControlSidebar: React.FC = React.memo(() => {
             <button
               key={item.id}
               type="button"
+              disabled={!isSolar1Available}
               className={state.solar1ShiftMode === item.id ? "active" : ""}
               onClick={() => dispatch({ type: "SET_SOLAR1_SHIFT", mode: item.id })}
             >
@@ -367,7 +465,7 @@ export const ControlSidebar: React.FC = React.memo(() => {
           ))}
         </div>
 
-        {state.solar1ShiftMode === "manual" && (
+        {isSolar1Available && state.solar1ShiftMode === "manual" && (
           <label className="field-label">
             <span>Lag [min]: {state.manualLagMin}</span>
             <input
@@ -383,12 +481,18 @@ export const ControlSidebar: React.FC = React.memo(() => {
           </label>
         )}
 
-        {shiftedSolar1 && (
-          <div className="hint-text mono">
-            {state.solar1ShiftMode === "l1_raw"
-              ? "No shift (L1 time)"
-              : `Delay: ${shiftedSolar1.meanDelayMin.toFixed(1)} min [${shiftedSolar1.minDelayMin.toFixed(0)}..${shiftedSolar1.maxDelayMin.toFixed(0)}]`}
+        {!isSolar1Available ? (
+          <div className="hint-text" data-testid="solar1-unavailable-hint">
+            SOLAR-1 unavailable for this episode
           </div>
+        ) : (
+          shiftedSolar1 && (
+            <div className="hint-text mono">
+              {state.solar1ShiftMode === "l1_raw"
+                ? "No shift (L1 time)"
+                : `Delay: ${shiftedSolar1.meanDelayMin.toFixed(1)} min [${shiftedSolar1.minDelayMin.toFixed(0)}..${shiftedSolar1.maxDelayMin.toFixed(0)}]`}
+            </div>
+          )
         )}
       </section>
 
@@ -571,5 +675,50 @@ export const ControlSidebar: React.FC = React.memo(() => {
         </div>
       </details>
     </aside>
+
+    <ImportEpisodeModal
+      isOpen={importModalOpen}
+      onClose={() => setImportModalOpen(false)}
+    />
+
+    {confirmDeleteOpen && activeEpisode?.source === "custom" && (
+      <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="delete-ep-title">
+        <div className="modal-card" data-testid="delete-episode-modal">
+          <div id="delete-ep-title" style={{ fontWeight: 600, fontSize: 15 }}>
+            Delete custom episode?
+          </div>
+          <div className="hint-text">
+            This will permanently remove <strong>{activeEpisode.label}</strong> (
+            <code>{activeEpisode.episode_id}</code>) and invalidate its cached results.
+          </div>
+          {deleteError && (
+            <div className="banner banner-danger">
+              <AlertTriangle size={14} />
+              <span>{deleteError}</span>
+            </div>
+          )}
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setConfirmDeleteOpen(false)}
+              disabled={deletingEpisode}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger"
+              data-testid="confirm-delete-episode-btn"
+              disabled={deletingEpisode}
+              onClick={() => void handleConfirmDelete()}
+            >
+              {deletingEpisode ? "Deleting…" : "Delete"}
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+    </>
   );
 });

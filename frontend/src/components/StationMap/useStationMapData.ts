@@ -127,11 +127,11 @@ export function useStationMapData(options: {
   );
   const lastSnapSigRef = useRef<string>("");
 
-  // 1. Debounced 49-station network snapshot (NOT dependent on alpha!)
+  // 1. Debounced network snapshot (NOT dependent on alpha!)
   useEffect(() => {
-    if (!catalog || !snapshotWindow || catalog.stations.length === 0) {
+    if (!catalog || !state.episodeId || !snapshotWindow || catalog.stations.length === 0) {
       setSnapshotState((prev) =>
-        !snapshotWindow || (prev && prev.paramSig !== snapParamSig) ? null : prev,
+        !snapshotWindow || !state.episodeId || (prev && prev.paramSig !== snapParamSig) ? null : prev,
       );
       setLoadingSnapshot(false);
       return;
@@ -268,7 +268,7 @@ export function useStationMapData(options: {
       setLoadingPair(false);
       return;
     }
-    if (!catalog || catalog.stations.length === 0) {
+    if (!catalog || !state.episodeId || catalog.stations.length === 0) {
       return;
     }
 
@@ -439,8 +439,10 @@ export function useStationMapData(options: {
       setLoadingMatrix(false);
       return;
     }
-    if (!catalog || catalog.stations.length === 0) {
-      setMatrixState((prev) => (prev && prev.paramSig !== matrixParamSig ? null : prev));
+    if (!catalog || !state.episodeId || catalog.stations.length === 0) {
+      setMatrixState((prev) =>
+        !state.episodeId || (prev && prev.paramSig !== matrixParamSig) ? null : prev,
+      );
       return;
     }
 

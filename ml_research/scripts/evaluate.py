@@ -80,6 +80,12 @@ def main() -> None:
         default=None,
         help="Optional output path to save recomputed metrics JSON.",
     )
+    parser.add_argument(
+        "--eval-m1-stride",
+        type=int,
+        default=None,
+        help="Optional M1 stride override (defaults to config eval_m1_stride or 1).",
+    )
     args = parser.parse_args()
 
     device = resolve_device(args.device)
@@ -97,6 +103,9 @@ def main() -> None:
         )
 
     split_protocol = str(cfg.get("split_protocol", "looe_4fold"))
+    split_kwargs = dict(cfg.get("split_kwargs", {}) or {})
+    split_kwargs.pop("zero_shot_stations", None)
+    split_kwargs.pop("baseless_policy", None)
     baseless_policy = str(cfg.get("baseless_policy", "train_quiet_proxy"))
     zs_stations = cfg.get("zero_shot_stations") or None
     fold_id = int(cfg["fold_id"])
@@ -109,12 +118,22 @@ def main() -> None:
         meta,
         zero_shot_stations=zs_stations,
         baseless_policy=baseless_policy,
+        **split_kwargs,
     )
     fold = folds[fold_id]
     mask_gen = MaskGenerator(
         dataset["station_coords"],
         dataset["station_dist_km"],
         seed=seed + fold_id * 100,
+    )
+
+    eval_m1_stride = int(
+        args.eval_m1_stride
+        if args.eval_m1_stride is not None
+        else cfg.get(
+            "eval_m1_stride",
+            eval_cfg.get("eval_m1_stride", eval_cfg.get("m1_stride", 1)),
+        )
     )
 
     recomputed, _ = evaluate_model_on_fold(
@@ -134,6 +153,7 @@ def main() -> None:
         stability_repeats=int(eval_cfg.get("stability_repeats", 5)),
         use_qc_clean_obs=True,
         return_outputs=False,
+        eval_m1_stride=eval_m1_stride,
     )
 
     if args.out_json is not None:
@@ -148,7 +168,16 @@ def main() -> None:
     )
 
     saved_metrics = bundle.get("metrics")
-    if args.eval_split.strip().lower() == "test" and isinstance(saved_metrics, dict):
+    saved_stride = (
+        int(saved_metrics.get("eval_m1_stride", 1))
+        if isinstance(saved_metrics, dict)
+        else eval_m1_stride
+    )
+    if (
+        args.eval_split.strip().lower() == "test"
+        and isinstance(saved_metrics, dict)
+        and (args.eval_m1_stride is None or eval_m1_stride == saved_stride)
+    ):
         diffs = _collect_metric_diffs(
             saved_metrics.get("eval_masks", {}),
             recomputed.get("eval_masks", {}),

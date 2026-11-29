@@ -595,3 +595,403 @@ def test_geomag_ml_data_package_not_gitignored(repo_root: Path) -> None:
     assert cache_res.returncode == 0
 
 
+# ---------------------------------------------------------------------------
+# U4.2: Baseless secular guard, piecewise_local_quiet, split_ranges & gate filters
+# ---------------------------------------------------------------------------
+
+
+def test_baseless_station_never_fits_linear_secular_trend(
+    synthetic_dataset: tuple[dict[str, np.ndarray], dict],
+) -> None:
+    """Verify GCK (has_baseline=False) always gets 0.0 secular slope while full-field CLF fits drift."""
+    arrays, meta = synthetic_dataset
+    codes = meta["station_codes"]
+    gck_idx = codes.index("GCK")
+    clf_idx = codes.index("CLF")
+
+    n_days = 200
+    n_t = 200 * 12  # 12 samples/day (2-hour stride for fast 200-day span) -> or 2400 points
+    t0 = 1_760_000_000
+    ts = t0 + np.arange(n_t, dtype=np.int64) * 7200
+    ep = np.zeros(n_t, dtype=np.int16)
+    n_st = len(codes)
+    has_base = arrays["station_has_baseline"].copy()
+
+    # Make all points valid quiet night-like points with linear +0.25 nT/day trend on both CLF and GCK
+    days = (ts - t0) / 86400.0
+    x_raw = np.broadcast_to(
+        np.where(has_base[:, None], np.array([[20000.0, 1000.0, 43000.0]]), np.array([[300.0, -50.0, 120.0]]))[None, :, :],
+        (n_t, n_st, 3),
+    ).copy()
+    x_raw[:, clf_idx, 0] += 0.25 * days
+    x_raw[:, gck_idx, 0] += 0.25 * days
+
+    ds = {
+        "X_raw": x_raw.astype(np.float32),
+        "M_valid": np.ones((n_t, n_st), dtype=bool),
+        "M_qc_clean": np.ones((n_t, n_st), dtype=bool),
+        "timestamps_unix_s": ts,
+        "episode_idx": ep,
+        "mlt_hours": np.zeros((n_t, n_st), dtype=np.float32),  # 0.0 -> night MLT
+        "sw_omni": np.full((n_t, 10), np.nan, dtype=np.float32),
+        "event_flags": np.ones(n_t, dtype=np.uint8),  # EVENT_FLAG_QUIET
+        "station_has_baseline": has_base,
+    }
+    tr_idx = np.arange(n_t, dtype=np.int64)
+
+    for sec_mode in ("auto", "linear_full_field"):
+        est = BaselineEstimator(
+            mode="target_kp_quiet_night",
+            use_secular_trend=True,
+            secular_mode=sec_mode,
+        ).fit(ds, tr_idx)
+        assert np.all(est.secular_slope_nT_per_day_[gck_idx] == 0.0)
+        assert np.isclose(est.secular_slope_nT_per_day_[clf_idx, 0], 0.25, atol=1e-3)
+
+
+def test_piecewise_local_quiet_two_blocks_zero_leakage_and_roundtrip(
+    synthetic_dataset: tuple[dict[str, np.ndarray], dict],
+    tmp_path: Path,
+) -> None:
+    """Verify piecewise_local_quiet B0 recovery across Nov 2025 (+60 nT) & Jul-Oct 2026, 0% test leakage, and roundtrip."""
+    import warnings
+    from geomag_ml.data.schema import EVENT_FLAG_QUIET, EVENT_FLAG_STORM, OMNI_COLS
+
+    arrays, meta = synthetic_dataset
+    codes = meta["station_codes"]
+    clf_idx = codes.index("CLF")
+    gck_idx = codes.index("GCK")
+    n_st = len(codes)
+
+    # Build Block 0 (Nov 2025: 3d quiet train + 1d purge + 2d storm test, shifted +60 nT)
+    # and Block 1 (Jul-Oct 2026: 65d quiet/storm train + 2d storm test, shifted 0 nT)
+    def _make_block(start_iso: str, n_days: int, ep_id: int) -> tuple[np.ndarray, np.ndarray]:
+        import pandas as pd
+        t_start = int(pd.Timestamp(start_iso).timestamp())
+        # 15-min sampling across n_days keeps runtime < 0.1s while preserving >1440s/60+ point counts
+        n_pts = n_days * 96
+        ts_blk = t_start + np.arange(n_pts, dtype=np.int64) * 900
+        ep_blk = np.full(n_pts, ep_id, dtype=np.int16)
+        return ts_blk, ep_blk
+
+    ts_b0, ep_b0 = _make_block("2025-11-05T00:00:00Z", 6, 0)
+    ts_b1, ep_b1 = _make_block("2026-07-01T00:00:00Z", 70, 1)
+    # Distant block > 60 days before Nov 2025 to test distant_block_policy fallback
+    ts_b2, ep_b2 = _make_block("2025-05-01T00:00:00Z", 2, 2)
+
+    # Sort chronologically: ep2 (May 2025) -> ep0 (Nov 2025) -> ep1 (Jul-Sep 2026)
+    ts = np.concatenate([ts_b2, ts_b0, ts_b1])
+    ep = np.concatenate([ep_b2, ep_b0, ep_b1])
+    n_t = ts.shape[0]
+
+    has_base = arrays["station_has_baseline"].copy()
+    b0_base = np.where(has_base[:, None], np.array([[20000.0, 1000.0, 43000.0]]), np.array([[300.0, -50.0, 120.0]]))
+    x_raw = np.broadcast_to(b0_base[None, :, :], (n_t, n_st, 3)).copy()
+    mlt = np.zeros((n_t, n_st), dtype=np.float32)  # night MLT
+
+    sw_omni = np.full((n_t, len(OMNI_COLS)), np.nan, dtype=np.float32)
+    kp_idx = OMNI_COLS.index("kp")
+    sym_idx = OMNI_COLS.index("sym_h")
+    ev = np.full(n_t, EVENT_FLAG_QUIET, dtype=np.uint8)
+    sw_omni[:, kp_idx] = 1.0
+    sw_omni[:, sym_idx] = 0.0
+
+    n_b2 = ts_b2.shape[0]
+    n_b0 = ts_b0.shape[0]
+    b0_slice = slice(n_b2, n_b2 + n_b0)
+    b1_slice = slice(n_b2 + n_b0, n_t)
+
+    # Nov 2025 block has +60 nT baseline offset on CLF X (and +25 nT on GCK X)
+    x_raw[b0_slice, clf_idx, 0] += 60.0
+    x_raw[b0_slice, gck_idx, 0] += 25.0
+    # Storm test days inside Nov 2025 (last 2 days of b0) have Dst = -100 nT
+    nov_test_start = n_b2 + 4 * 96
+    nov_test_end = n_b2 + 6 * 96
+    x_raw[nov_test_start:nov_test_end, clf_idx, 0] -= 100.0
+    sw_omni[nov_test_start:nov_test_end, kp_idx] = 7.0
+    sw_omni[nov_test_start:nov_test_end, sym_idx] = -100.0
+    ev[nov_test_start:nov_test_end] = EVENT_FLAG_STORM
+
+    # Jul-Sep 2026 block has gentle +0.1 nT/day linear drift inside the continuous block
+    days_b1 = (ts[b1_slice] - ts[b1_slice][0]) / 86400.0
+    x_raw[b1_slice, clf_idx, 0] += 0.1 * days_b1
+    # Last 2 days of b1 are storm test
+    jul_test_start = n_t - 2 * 96
+    x_raw[jul_test_start:n_t, clf_idx, 0] -= 80.0
+    sw_omni[jul_test_start:n_t, kp_idx] = 6.0
+    sw_omni[jul_test_start:n_t, sym_idx] = -80.0
+    ev[jul_test_start:n_t] = EVENT_FLAG_STORM
+
+    # Distant May 2025 block has +120 nT baseline shift and storm on day 2
+    x_raw[:n_b2, clf_idx, 0] += 120.0
+    x_raw[96:n_b2, clf_idx, 0] -= 50.0
+    sw_omni[96:n_b2, kp_idx] = 6.0
+    ev[96:n_b2] = EVENT_FLAG_STORM
+
+    ds = {
+        "X_raw": x_raw.astype(np.float32),
+        "M_valid": np.ones((n_t, n_st), dtype=bool),
+        "M_qc_clean": np.ones((n_t, n_st), dtype=bool),
+        "timestamps_unix_s": ts,
+        "episode_idx": ep,
+        "mlt_hours": mlt,
+        "sw_omni": sw_omni,
+        "event_flags": ev,
+        "station_has_baseline": has_base,
+    }
+
+    # Train indices exclude all test windows and the May 2025 distant block
+    train_idx = np.concatenate(
+        [
+            np.arange(n_b2, n_b2 + 3 * 96, dtype=np.int64),       # Nov 5..7 quiet
+            np.arange(n_b2 + n_b0, jul_test_start - 96, dtype=np.int64),  # Jul-Sep quiet
+        ]
+    )
+    test_idx = np.concatenate(
+        [
+            np.arange(nov_test_start, nov_test_end, dtype=np.int64),
+            np.arange(jul_test_start, n_t, dtype=np.int64),
+            np.arange(0, n_b2, dtype=np.int64),
+        ]
+    )
+
+    est = BaselineEstimator(
+        mode="target_kp_quiet_night",
+        secular_mode="piecewise_local_quiet",
+        block_gap_days=14.0,
+        anchor_window_days=30.0,
+        max_anchor_dist_days=45.0,
+        distant_block_policy="causal_quiet_prefix",
+    ).fit(ds, train_idx)
+
+    # Zero test leakage: perturb test_idx by +5000 nT and refit
+    ds_pert = {k: v.copy() for k, v in ds.items()}
+    ds_pert["X_raw"][test_idx] += np.float32(5000.0)
+    est_pert = BaselineEstimator(
+        mode="target_kp_quiet_night",
+        secular_mode="piecewise_local_quiet",
+        block_gap_days=14.0,
+        anchor_window_days=30.0,
+        max_anchor_dist_days=45.0,
+        distant_block_policy="causal_quiet_prefix",
+    ).fit(ds_pert, train_idx)
+
+    assert np.allclose(est.B0_nT_, est_pert.B0_nT_, atol=1e-7, equal_nan=True)
+    assert est.local_anchors_ == est_pert.local_anchors_
+    assert len(est.local_anchors_[clf_idx]) >= 3  # Nov 2025 anchor + multiple Jul-Sep anchors
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        delta = est.transform(
+            ds["X_raw"],
+            ds["M_valid"],
+            ds["episode_idx"],
+            timestamps_unix_s=ds["timestamps_unix_s"],
+            station_has_baseline=ds["station_has_baseline"],
+            sw_omni=ds["sw_omni"],
+            mlt_hours=ds["mlt_hours"],
+            event_flags=ds["event_flags"],
+        )
+    assert any("distant_block_policy" in str(w.message) for w in caught)
+
+    # Nov 2025 B0 (+60 nT) recovered < 2 nT error -> storm Dst = -100 nT preserved cleanly!
+    nov_med = float(np.median(delta[nov_test_start:nov_test_end, clf_idx, 0]))
+    assert abs(nov_med - (-100.0)) < 2.0
+    # Baseless GCK in Nov 2025 also recovered near 0 nT quiet level
+    gck_nov_med = float(np.median(delta[n_b2 : n_b2 + 3 * 96, gck_idx, 0]))
+    assert abs(gck_nov_med) < 2.0
+    # Distant May 2025 block uses causal quiet prefix (day 1 = 0 nT, day 2 storm = -50 nT)
+    assert abs(float(np.median(delta[96:n_b2, clf_idx, 0])) - (-50.0)) < 2.0
+    assert np.all(np.isfinite(delta))
+
+    # Serialization roundtrip via scaler.json reproduces transform() bit-for-bit
+    scaler_json = tmp_path / "scaler_pw.json"
+    save_scaler_json(scaler_json, est, None)
+    est_loaded, _ = load_scaler_json(scaler_json)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        delta_loaded = est_loaded.transform(
+            ds["X_raw"],
+            ds["M_valid"],
+            ds["episode_idx"],
+            timestamps_unix_s=ds["timestamps_unix_s"],
+            station_has_baseline=ds["station_has_baseline"],
+            sw_omni=ds["sw_omni"],
+            mlt_hours=ds["mlt_hours"],
+            event_flags=ds["event_flags"],
+        )
+    assert np.array_equal(delta, delta_loaded, equal_nan=True)
+
+
+def test_block_temporal_split_ranges_and_storm_quiet_balance(
+    synthetic_dataset: tuple[dict[str, np.ndarray], dict],
+) -> None:
+    """Verify explicit split_ranges, storm/quiet balance validation, and forced eclipse/SPE pinning."""
+    import pandas as pd
+    from geomag_ml.data.schema import (
+        EVENT_FLAG_ECLIPSE,
+        EVENT_FLAG_QUIET,
+        EVENT_FLAG_SPE,
+        EVENT_FLAG_STORM,
+        OMNI_COLS,
+    )
+    from geomag_ml.data.splits import compute_min_temporal_gap_sec, create_splits
+
+    arrays, meta = synthetic_dataset
+    # Continuous 20-day dataset: 2026-08-01 .. 2026-08-20
+    n_days = 20
+    n_t = n_days * 1440
+    t0 = int(pd.Timestamp("2026-08-01T00:00:00Z").timestamp())
+    ts = t0 + np.arange(n_t, dtype=np.int64) * 60
+    n_st = len(meta["station_codes"])
+
+    ev = np.full(n_t, EVENT_FLAG_QUIET, dtype=np.uint8)
+    sw_omni = np.full((n_t, len(OMNI_COLS)), np.nan, dtype=np.float32)
+    sw_omni[:, OMNI_COLS.index("kp")] = 1.0
+
+    # Inject storms into train (day 3) and test (day 16), leaving val (days 9..13) purely quiet first
+    ev[2 * 1440 : 4 * 1440] = EVENT_FLAG_STORM
+    sw_omni[2 * 1440 : 4 * 1440, OMNI_COLS.index("kp")] = 6.0
+    ev[15 * 1440 : 17 * 1440] = EVENT_FLAG_STORM
+    sw_omni[15 * 1440 : 17 * 1440, OMNI_COLS.index("kp")] = 6.0
+
+    # Inject eclipse on day 18 (inside test) and SPE on day 5 (inside train) to verify auto-pinning + purge
+    ev[17 * 1440 + 600 : 17 * 1440 + 780] = EVENT_FLAG_ECLIPSE
+    ev[4 * 1440 + 300 : 4 * 1440 + 420] = EVENT_FLAG_SPE
+
+    ds = {
+        "X_raw": np.ones((n_t, n_st, 3), dtype=np.float32),
+        "M_valid": np.ones((n_t, n_st), dtype=bool),
+        "M_qc_clean": np.ones((n_t, n_st), dtype=bool),
+        "timestamps_unix_s": ts,
+        "episode_idx": np.zeros(n_t, dtype=np.int16),
+        "episode_bounds": np.array([[0, n_t]], dtype=np.int64),
+        "station_has_baseline": arrays["station_has_baseline"].copy(),
+        "event_flags": ev,
+        "sw_omni": sw_omni,
+    }
+
+    ranges = {
+        "train": [["2026-08-01", "2026-08-07"]],
+        "val": [["2026-08-09", "2026-08-13"]],
+        "test": [["2026-08-15", "2026-08-20"]],
+    }
+
+    # Purely quiet val must raise ValueError under require_storm_and_quiet_in_all=True
+    with pytest.raises(ValueError, match="storm minutes"):
+        create_splits(
+            "block_temporal",
+            ds,
+            meta,
+            split_ranges=ranges,
+            require_storm_and_quiet_in_all=True,
+        )
+
+    # Add a 1-day storm inside val (day 11) -> now train, val, and test all contain both quiet and storm
+    ev[10 * 1440 : 11 * 1440] = EVENT_FLAG_STORM
+    sw_omni[10 * 1440 : 11 * 1440, OMNI_COLS.index("kp")] = 5.5
+
+    folds = create_splits(
+        "block_temporal",
+        ds,
+        meta,
+        split_ranges=ranges,
+        require_storm_and_quiet_in_all=True,
+        purge_gap_min=1440,
+    )
+    assert len(folds) == 1
+    fold = folds[0]
+    assert compute_min_temporal_gap_sec(ts, fold.train_idx, fold.test_idx) >= 86400
+    assert compute_min_temporal_gap_sec(ts, fold.train_idx, fold.val_idx) >= 86400
+    assert compute_min_temporal_gap_sec(ts, fold.val_idx, fold.test_idx) >= 86400
+
+    special_idx = np.flatnonzero((ev & (EVENT_FLAG_ECLIPSE | EVENT_FLAG_SPE)) != 0)
+    assert np.all(np.isin(special_idx, fold.test_idx))
+    assert not np.any(np.isin(special_idx, fold.train_idx))
+    assert not np.any(np.isin(special_idx, fold.val_idx))
+
+
+def test_check_phase2_gate_multitrack_filters(tmp_path: Path) -> None:
+    """Verify check_phase2_gate isolates Track 1 (oct2026) vs Track 2 (extended) without SHA collisions."""
+    import importlib.util
+    from geomag_ml.utils.io import write_json
+
+    gate_path = Path(__file__).resolve().parents[1] / "scripts" / "check_phase2_gate.py"
+    spec = importlib.util.spec_from_file_location("check_phase2_gate", gate_path)
+    assert spec is not None and spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate_mod)
+
+    dummy_metrics = {
+        "eval_masks": {
+            mode: {
+                belt: {
+                    comp: {"rmse_nT": 10.0, "mae_nT": 7.0, "r2": 0.9, "pearson_r": 0.95, "n_points": 100}
+                    for comp in ("vector_3d", "X", "Y", "Z")
+                }
+                for belt in ("global", "europe_mid", "auroral", "canada")
+            }
+            for mode in ("M1", "M2", "M3_500km", "M3_1000km", "M4")
+        }
+    }
+
+    # Track 1 run (oct2026, looe_4fold)
+    r1 = tmp_path / "p1_B_ridge_zscore_oct2026_f0_s42"
+    write_json(
+        r1 / "config.json",
+        {
+            "run_id": r1.name,
+            "phase": "phase1",
+            "branch": "B",
+            "tag": "ridge_zscore",
+            "fold_id": 0,
+            "dataset_sha256": "1111aaaa",
+            "dataset_tag": "oct2026",
+            "split_protocol": "looe_4fold",
+            "baseless_policy": "train_quiet_proxy",
+            "zero_shot": False,
+            "smoke": False,
+            "params": {},
+        },
+    )
+    write_json(r1 / "metrics.json", dummy_metrics)
+
+    # Track 2 runs (ext2025, block_temporal, 1 fold)
+    for ph, br, tg in (("phase1", "B", "ridge_zscore"), ("phase2", "B", "wide_mlp_zscore")):
+        r2 = tmp_path / f"{ph}_{br}_{tg}_ext2025_f0_s42"
+        write_json(
+            r2 / "config.json",
+            {
+                "run_id": r2.name,
+                "phase": ph,
+                "branch": br,
+                "tag": tg,
+                "fold_id": 0,
+                "dataset_sha256": "2222bbbb",
+                "dataset_tag": "ext2025",
+                "split_protocol": "block_temporal",
+                "baseless_policy": "train_quiet_proxy",
+                "zero_shot": False,
+                "smoke": False,
+                "params": {},
+                "model_kwargs": {},
+            },
+        )
+        write_json(r2 / "metrics.json", dummy_metrics)
+
+    with pytest.raises(ValueError, match="Inconsistent dataset_sha256"):
+        gate_mod.build_phase2_gate_report(tmp_path)
+
+    rep_ext = gate_mod.build_phase2_gate_report(
+        tmp_path, dataset_tag="ext2025", protocol="block_temporal"
+    )
+    assert rep_ext["dataset_sha256"] == "2222bbbb"
+    assert rep_ext["split_protocol"] == "block_temporal"
+    assert rep_ext["gate_summary"]["expected_folds"] == 1
+    assert rep_ext["gate_summary"]["branch_b_configs_complete"] is True
+
+    rep_oct = gate_mod.build_phase2_gate_report(tmp_path, dataset_sha="1111")
+    assert rep_oct["dataset_sha256"] == "1111aaaa"
+    assert rep_oct["gate_summary"]["expected_folds"] == 4
+
+

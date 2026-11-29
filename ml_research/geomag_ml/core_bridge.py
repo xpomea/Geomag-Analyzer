@@ -90,25 +90,39 @@ def import_cross_wavelet() -> ModuleType:
     return _import_backend_module("geomag_core.cross_wavelet")
 
 
+def import_qc() -> ModuleType:
+    """Import read-only `geomag_core.qc`."""
+    return _import_backend_module("geomag_core.qc")
+
+
 def import_etl_parsers() -> SimpleNamespace:
     """Import read-only ETL parsers and constants from `geomag_etl`."""
     intermagnet = _import_backend_module("geomag_etl.intermagnet")
     omni = _import_backend_module("geomag_etl.omni")
+    oulu = _import_backend_module("geomag_etl.oulu")
     config = _import_backend_module("geomag_etl.config")
     return SimpleNamespace(
         intermagnet=intermagnet,
         omni=omni,
+        oulu=oulu,
         config=config,
         parse_iaga2002_file=intermagnet.parse_iaga2002_file,
         align_day_record_to_episode=intermagnet.align_day_record_to_episode,
+        deduplicate_iaga_records=intermagnet.deduplicate_iaga_records,
+        infer_station_region=intermagnet.infer_station_region,
         IagaDayRecord=intermagnet.IagaDayRecord,
         normalize_lon_180=intermagnet.normalize_lon_180,
         parse_omni_hro_file=omni.parse_omni_hro_file,
+        parse_omni_any=omni.parse_omni_any,
+        parse_oulu_csv=oulu.parse_oulu_csv,
+        normalize_oulu_for_episode=oulu.normalize_oulu_for_episode,
         EPISODES=config.EPISODES,
         OMNI_HRO_COLUMNS=config.OMNI_HRO_COLUMNS,
         OMNI_LINE_WIDTH=config.OMNI_LINE_WIDTH,
         BASELINE_NORM_THRESHOLD_NT=config.BASELINE_NORM_THRESHOLD_NT,
         INTERMAGNET_FILL_VALUES=config.INTERMAGNET_FILL_VALUES,
+        QUALITY_PRIORITY=config.QUALITY_PRIORITY,
+        KNOWN_STATION_REGIONS=config.KNOWN_STATION_REGIONS,
     )
 
 
@@ -132,6 +146,7 @@ __all__ = [
     "import_etl_parsers",
     "import_mlt",
     "import_polarization",
+    "import_qc",
     "import_spectral",
     "is_backend_available",
 ]

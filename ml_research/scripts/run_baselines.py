@@ -213,6 +213,19 @@ def main() -> None:
         help="Optional comma-separated tag substring filter.",
     )
     parser.add_argument("--seed", type=int, default=None, help="Optional seed override.")
+    parser.add_argument(
+        "--eval-m1-stride",
+        type=int,
+        default=None,
+        help="Optional M1 evaluation row stride override (default: from config, or 1).",
+    )
+    parser.add_argument(
+        "--save-val-outputs",
+        type=str,
+        default=None,
+        choices=("full", "compact", "none"),
+        help="Optional val_outputs.npz mode override: full, compact, or none.",
+    )
     args = parser.parse_args()
 
     cfg = read_yaml(resolve_project_path(args.config))
@@ -232,9 +245,14 @@ def main() -> None:
     git_commit = get_git_commit(REPO_ROOT)
 
     split_protocol = str(cfg.get("split_protocol", "looe_4fold"))
+    split_kwargs = dict(cfg.get("split_kwargs", {}) or {})
+    split_kwargs.pop("zero_shot_stations", None)
+    split_kwargs.pop("baseless_policy", None)
     baseline_mode = str(cfg.get("baseline_mode", "temp_train_quiet_proxy"))
     baseless_policy = str(cfg.get("baseless_policy", "train_quiet_proxy"))
     variation_step_policy = str(cfg.get("variation_step_policy", "flag_qc_exclude"))
+    secular_mode = str(cfg.get("secular_mode", "auto"))
+    baseline_kwargs = dict(cfg.get("baseline_kwargs", {}) or {})
     zs_stations = tuple(cfg.get("default_zero_shot_stations", list(DEFAULT_ZERO_SHOT_STATIONS)))
     eval_cfg = dict(cfg.get("eval", {}))
 
@@ -244,6 +262,7 @@ def main() -> None:
         meta,
         zero_shot_stations=None,
         baseless_policy=baseless_policy,
+        **split_kwargs,
     )
     folds_zs = create_splits(
         split_protocol,
@@ -251,6 +270,7 @@ def main() -> None:
         meta,
         zero_shot_stations=zs_stations,
         baseless_policy=baseless_policy,
+        **split_kwargs,
     )
 
     if str(args.fold).strip().lower() == "all":
@@ -285,6 +305,8 @@ def main() -> None:
                     mode=baseline_mode,
                     baseless_policy=baseless_policy,
                     variation_step_policy=variation_step_policy,
+                    secular_mode=secular_mode,
+                    **baseline_kwargs,
                 ).fit(dataset, fold.train_idx, station_train_mask=fold.station_train_mask)
                 x_delta = est.transform(
                     dataset["X_raw"],
@@ -292,6 +314,9 @@ def main() -> None:
                     dataset["episode_idx"],
                     timestamps_unix_s=dataset["timestamps_unix_s"],
                     station_has_baseline=dataset["station_has_baseline"],
+                    sw_omni=dataset.get("sw_omni"),
+                    mlt_hours=dataset.get("mlt_hours"),
+                    event_flags=dataset.get("event_flags"),
                 )
                 if scaling == "none":
                     scaler_obj = None
@@ -323,6 +348,20 @@ def main() -> None:
                 exp, x_work, dataset["M_qc_clean"], fold, in_train, dataset, mask_gen, scaler_obj
             )
 
+            eval_m1_stride = int(
+                args.eval_m1_stride
+                if args.eval_m1_stride is not None
+                else eval_cfg.get(
+                    "eval_m1_stride",
+                    eval_cfg.get("m1_stride", cfg.get("eval_m1_stride", 1)),
+                )
+            )
+            save_val_outputs = str(
+                args.save_val_outputs
+                if args.save_val_outputs is not None
+                else eval_cfg.get("save_val_outputs", cfg.get("save_val_outputs", "full"))
+            ).strip().lower()
+
             metrics, outputs = evaluate_model_on_fold(
                 model,
                 dataset,
@@ -339,7 +378,9 @@ def main() -> None:
                 stability_drop_fracs=eval_cfg.get("stability_drop_fracs", (0.20, 0.30, 0.40)),
                 stability_repeats=int(eval_cfg.get("stability_repeats", 5)),
                 use_qc_clean_obs=True,
-                return_outputs=True,
+                return_outputs=(save_val_outputs != "none"),
+                eval_m1_stride=eval_m1_stride,
+                save_val_outputs=save_val_outputs,
             )
 
             elapsed = time.perf_counter() - t0
@@ -377,11 +418,17 @@ def main() -> None:
                 "zero_shot_stations": list(zs_stations) if is_zs else [],
                 "params": exp.get("params", {}),
                 "split_protocol": split_protocol,
+                "split_kwargs": split_kwargs,
                 "baseline_mode": baseline_mode,
                 "baseless_policy": baseless_policy,
                 "variation_step_policy": variation_step_policy,
+                "secular_mode": secular_mode,
+                "eval_m1_stride": eval_m1_stride,
+                "save_val_outputs": save_val_outputs,
+                "eval_config": eval_cfg,
                 "git_commit": git_commit,
                 "dataset_path": portable_path_str(dataset_path, repo_root=REPO_ROOT),
+                "dataset_tag": dataset_tag,
                 "dataset_sha256": dataset_sha256,
                 "fold_id": int(f_id),
                 "seed": seed,

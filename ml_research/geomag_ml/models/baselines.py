@@ -558,21 +558,32 @@ class RidgeSchurBaseline(BaseGeomagModel):
         m_val = m_all[sub_idx] & np.all(np.isfinite(x_val), axis=-1)
         y_true_nT = scaler.inverse_transform(x_val) if scaler is not None else np.asarray(x_val, dtype=np.float32)
 
-        m1_list = mask_generator.generate_m1(m_val, m_val, in_tr)
+        m1_base_valid = m_val & in_tr[None, :]
+        has_other_obs = (np.sum(m1_base_valid, axis=1, keepdims=True) - m1_base_valid.astype(np.int64)) >= 1
+        m1_eval_mask = m1_base_valid & has_other_obs
+        has_m1 = bool(np.any(m1_eval_mask))
         m2_list = mask_generator.generate_m2(m_val, m_val, in_tr, drop_frac=0.25, n_repeats=2, min_obs=4)
-        scenarios = m1_list + m2_list
-        if not scenarios:
+        if not has_m1 and not m2_list:
             return float(self.alpha_grid[0])
 
         best_alpha = float(self.alpha_grid[0])
         best_rmse = math.inf
         dummy_belt = np.zeros(x_all.shape[1], dtype=np.int8)
+        x_m1_in = np.where(m1_base_valid[..., None], np.nan_to_num(x_val, nan=0.0), np.float32(0.0))
 
         for alpha in self.alpha_grid:
             self.best_alpha_ = float(alpha)
             self._invalidate_precision_cache()
             acc = StreamingMetricsAccumulator(dummy_belt)
-            for sc in scenarios:
+            if has_m1:
+                pred_m1_work = self.predict_m1_loo(x_m1_in, m1_base_valid)
+                pred_m1_nT = (
+                    scaler.inverse_transform(pred_m1_work)
+                    if scaler is not None
+                    else pred_m1_work
+                )
+                acc.update(y_true_nT, pred_m1_nT, m1_eval_mask)
+            for sc in m2_list:
                 x_in = np.where(sc.obs_mask[..., None], np.nan_to_num(x_val, nan=0.0), np.float32(0.0))
                 pred_work = self.predict_masked(x_in, sc.obs_mask, sc.target_mask)
                 pred_nT = scaler.inverse_transform(pred_work) if scaler is not None else pred_work
@@ -583,6 +594,94 @@ class RidgeSchurBaseline(BaseGeomagModel):
                 best_rmse = float(res)
                 best_alpha = float(alpha)
         return best_alpha
+
+    def predict_m1_loo(
+        self,
+        X_work: np.ndarray,
+        obs_base: np.ndarray,
+    ) -> np.ndarray:
+        """Exact rank-3 block leave-one-station-out M1 prediction in one pass per missingness pattern."""
+        if self.active_idx_ is None or self.mu_ is None or self.Sigma_ is None:
+            raise RuntimeError("RidgeSchurBaseline must be fitted before predict_m1_loo().")
+
+        x_a = np.asarray(X_work[:, self.active_idx_, :], dtype=np.float64)
+        m_a = np.asarray(obs_base[:, self.active_idx_], dtype=bool)
+        n_t, n_tr, _ = x_a.shape
+        d_dim = 3 * n_tr
+        x_a_clean = np.where(m_a[..., None], np.nan_to_num(x_a, nan=0.0), 0.0)
+        x_flat = x_a_clean.reshape(n_t, d_dim)
+
+        pred_a = np.full((n_t, n_tr, 3), np.nan, dtype=np.float64)
+        if n_t == 0 or n_tr == 0:
+            return np.full((n_t, self.n_total_stations_, 3), np.nan, dtype=np.float32)
+
+        p_mat = self._get_precision_matrix()
+        mu_3d = self.mu_.reshape(n_tr, 3)
+        patterns = _group_unique_patterns(m_a)
+
+        for pat_st, rows_p in patterns:
+            obs_st = np.flatnonzero(pat_st)
+            m_obs = int(obs_st.size)
+            if m_obs < 1:
+                continue
+
+            pat_d = np.repeat(pat_st, 3)
+            o_idx = np.flatnonzero(pat_d)
+            u_idx = np.flatnonzero(~pat_d)
+            diff_o = x_flat[rows_p][:, o_idx] - self.mu_[None, o_idx]
+
+            l_uu = None
+            p_uo = None
+            if u_idx.size == 0:
+                q_mat = p_mat
+            elif u_idx.size < o_idx.size:
+                p_uu = p_mat[np.ix_(u_idx, u_idx)]
+                p_uo = p_mat[np.ix_(u_idx, o_idx)]
+                l_uu = cho_factor(p_uu, check_finite=False)
+                q_mat = p_mat[np.ix_(o_idx, o_idx)] - p_uo.T @ cho_solve(
+                    l_uu, p_uo, check_finite=False
+                )
+                q_mat = 0.5 * (q_mat + q_mat.T)
+            else:
+                s_oo = self.Sigma_[np.ix_(o_idx, o_idx)].copy()
+                s_oo.flat[:: o_idx.size + 1] += self.best_alpha_
+                l_oo = cho_factor(s_oo, check_finite=False)
+                q_mat = cho_solve(l_oo, np.eye(o_idx.size, dtype=np.float64), check_finite=False)
+                q_mat = 0.5 * (q_mat + q_mat.T)
+
+            if m_obs >= 2:
+                # Exact rank-3 block LOO: x_hat_k^{LOO} = x_k - Q_{kk}^{-1} (Q * diff_O)_k
+                u_vec = (diff_o @ q_mat).reshape(rows_p.shape[0], m_obs, 3)
+                q_blocks = q_mat.reshape(m_obs, 3, m_obs, 3)
+                diag_idx = np.arange(m_obs)
+                q_diag = q_blocks[diag_idx, :, diag_idx, :]  # (m_obs, 3, 3)
+                q_diag_inv = np.linalg.inv(q_diag)  # vectorized batch 3x3 inversion
+                loo_delta = np.einsum("mij,nmj->nmi", q_diag_inv, u_vec)
+                x_obs_3d = x_a_clean[rows_p][:, obs_st, :]
+                pred_a[np.ix_(rows_p, obs_st)] = x_obs_3d - loo_delta
+
+            # Also populate any unobserved active stations cleanly (for consistency if queried)
+            if u_idx.size > 0:
+                unobs_st = np.flatnonzero(~pat_st)
+                if l_uu is not None and p_uo is not None:
+                    k_gain_t = -cho_solve(l_uu, p_uo, check_finite=False)
+                    pred_u = self.mu_[None, u_idx] + diff_o @ k_gain_t.T
+                else:
+                    s_ou = self.Sigma_[np.ix_(o_idx, u_idx)]
+                    pred_u = self.mu_[None, u_idx] + (diff_o @ q_mat) @ s_ou
+                pred_a[np.ix_(rows_p, unobs_st)] = pred_u.reshape(
+                    rows_p.shape[0], unobs_st.size, 3
+                )
+            elif m_obs == 1:
+                pred_a[np.ix_(rows_p, obs_st)] = mu_3d[None, obs_st, :]
+
+        out = np.full(
+            (n_t, self.n_total_stations_, 3),
+            np.nan,
+            dtype=np.float32,
+        )
+        out[:, self.active_idx_, :] = pred_a.astype(np.float32)
+        return out
 
     def predict_masked(
         self,

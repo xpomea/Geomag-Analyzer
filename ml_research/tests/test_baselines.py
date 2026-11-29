@@ -263,3 +263,62 @@ def test_portable_dataset_path_in_config_serialization(
     ext_str = portable_path_str(ext_file, repo_root=repo_root)
     assert ext_str == ext_file.as_posix()
 
+
+def test_ridge_schur_m1_loo_exact_parity_with_missing_patterns() -> None:
+    """Verify U4.3 rank-3 block LOO formula matches classical per-station predict_masked < 1e-5."""
+    from geomag_ml.data.masks import MaskGenerator
+
+    rng = np.random.default_rng(808)
+    n_t, n_st = 220, 8
+    driver = rng.normal(0.0, 25.0, size=(n_t, 4))
+    mix = rng.normal(0.0, 1.0, size=(4, n_st * 3))
+    x = (driver @ mix).reshape(n_t, n_st, 3) + rng.normal(0.0, 3.0, size=(n_t, n_st, 3))
+
+    m_qc = np.ones((n_t, n_st), dtype=bool)
+    # Realistic varying missingness patterns in both train and test (0, 1, 2, 3 missing stations)
+    m_qc[10:40, 2] = False
+    m_qc[25:60, 5] = False
+    m_qc[120:145, 1] = False
+    m_qc[130:160, 4] = False
+    m_qc[155:175, 6] = False
+    # Row 180 has only 1 observed in_train station -> M1 undefined for that single station
+    m_qc[180, 1:] = False
+    # Station 7 is ~in_train (Zero-Shot)
+    in_train = np.array([True, True, True, True, True, True, True, False], dtype=bool)
+
+    train_idx = np.arange(0, 110, dtype=np.int64)
+    test_idx = np.arange(110, 220, dtype=np.int64)
+
+    ridge = RidgeSchurBaseline(alpha_grid=(0.1, 1.0), n_em_iters=15).fit(
+        x, m_qc, train_idx, in_train
+    )
+
+    x_te = x[test_idx]
+    m_te = m_qc[test_idx]
+    obs_base = m_te & in_train[None, :]
+    x_in_base = np.where(obs_base[..., None], x_te, 0.0)
+
+    loo_pred = ridge.predict_m1_loo(x_in_base, obs_base)
+    assert np.all(np.isnan(loo_pred[:, 7, :]))  # ~in_train stays NaN
+
+    # Compare against classical per-station M1 predict_masked across all active stations
+    coords = np.zeros((n_st, 4), dtype=np.float32)
+    dist = np.ones((n_st, n_st), dtype=np.float32) * 500.0
+    np.fill_diagonal(dist, 0.0)
+    gen = MaskGenerator(coords, dist, seed=42)
+
+    max_diff = 0.0
+    checked_pts = 0
+    for sc in gen.iter_m1(obs_base, obs_base, in_train):
+        j = int(sc.meta["station_idx"])
+        x_sc = np.where(sc.obs_mask[..., None], x_te, 0.0)
+        ref_pred = ridge.predict_masked(x_sc, sc.obs_mask, sc.target_mask)
+        tgt_j = sc.target_mask[:, j]
+        if np.any(tgt_j):
+            diff = np.max(np.abs(loo_pred[tgt_j, j, :] - ref_pred[tgt_j, j, :]))
+            max_diff = max(max_diff, float(diff))
+            checked_pts += int(np.sum(tgt_j))
+
+    assert checked_pts > 500
+    assert max_diff < 1e-5
+

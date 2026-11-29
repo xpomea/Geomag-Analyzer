@@ -1,8 +1,11 @@
 import type {
   CacheEntryOut,
   CatalogResponse,
+  DeleteEpisodeResponse,
+  EpisodeQcReportResponse,
   GeomagTimeseriesResponse,
   HealthResponse,
+  ImportEpisodeResponse,
   JobStatusResponse,
   MeridionalFLRRequest,
   MeridionalFLRResponse,
@@ -58,6 +61,7 @@ export async function requestJson<T>(
   const headers = new Headers(options.headers);
   if (
     options.body !== undefined &&
+    !(options.body instanceof FormData) &&
     typeof options.body === "string" &&
     !headers.has("Content-Type")
   ) {
@@ -239,6 +243,37 @@ export function listCacheEntries(
 
 export function shutdownServer(): Promise<ShutdownResponse> {
   return requestJson<ShutdownResponse>("/api/shutdown", { method: "POST" });
+}
+
+export function importEpisode(
+  formData: FormData,
+  signal?: AbortSignal,
+): Promise<ImportEpisodeResponse> {
+  return requestJson<ImportEpisodeResponse>("/api/episodes/import", {
+    method: "POST",
+    body: formData,
+    signal,
+  });
+}
+
+export function deleteEpisode(
+  episodeId: string,
+  signal?: AbortSignal,
+): Promise<DeleteEpisodeResponse> {
+  return requestJson<DeleteEpisodeResponse>(
+    `/api/episodes/${encodeURIComponent(episodeId)}`,
+    { method: "DELETE", signal },
+  );
+}
+
+export function getEpisodeQcReport(
+  episodeId: string,
+  signal?: AbortSignal,
+): Promise<EpisodeQcReportResponse> {
+  return requestJson<EpisodeQcReportResponse>(
+    `/api/episodes/${encodeURIComponent(episodeId)}/qc`,
+    { signal },
+  );
 }
 
 export interface JobStreamHandlers {

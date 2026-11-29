@@ -42,6 +42,20 @@ export interface ShutdownResponse {
   message: string;
 }
 
+export interface EpisodeQcSummary {
+  qc_version?: string;
+  despiked_points?: number;
+  interpolated_points?: number;
+  plateau_windows?: number;
+  plateau_minutes?: number;
+  flatline_windows?: number;
+  flatline_minutes?: number;
+  baseline_steps?: number;
+  baseline_step_minutes?: number;
+  excluded_qc_minutes?: number;
+  [key: string]: unknown;
+}
+
 export interface EpisodeInfo {
   episode_id: string;
   label: string;
@@ -51,6 +65,10 @@ export interface EpisodeInfo {
   n_days: number;
   omni_available: boolean;
   oulu_baseline_cpm: number | null;
+  solar1_available?: boolean;
+  oulu_available?: boolean;
+  source?: "builtin" | "custom";
+  qc_summary?: EpisodeQcSummary | null;
 }
 
 export interface StationInfo {
@@ -114,6 +132,7 @@ export interface GeomagTimeseriesResponse {
 }
 
 export interface Solar1Series {
+  available?: boolean;
   timestamps_utc: string[];
   time_frame: string;
   shift_mode: string;
@@ -122,7 +141,7 @@ export interface Solar1Series {
   series: Record<string, (number | null)[]>;
   swips_flags: (number | null)[];
   is_swips_valid: boolean[];
-  warning: string;
+  warning: string | null;
 }
 
 export interface OmniSeries {
@@ -141,6 +160,7 @@ export interface OuluSeries {
   uncorrected_cpm: (number | null)[];
   pressure_mbar: (number | null)[];
   delta_n_pct: (number | null)[];
+  warning?: string | null;
 }
 
 export interface SpaceWeatherResponse {
@@ -148,6 +168,34 @@ export interface SpaceWeatherResponse {
   solar1: Solar1Series;
   omni: OmniSeries | null;
   oulu: OuluSeries | null;
+}
+
+export interface ImportEpisodeResponse {
+  episode: EpisodeInfo;
+  stations_count: number;
+  files_parsed: number;
+  duplicates_resolved: number;
+  qc_summary: EpisodeQcSummary;
+  warnings: string[];
+}
+
+export interface DeleteEpisodeResponse {
+  episode_id: string;
+  deleted: boolean;
+  invalidated_cache_entries: number;
+}
+
+export interface EpisodeQcReportResponse {
+  episode_id: string;
+  source: "builtin" | "custom";
+  qc_version?: string;
+  qc_report_available?: boolean;
+  summary: EpisodeQcSummary;
+  plateau_intervals?: Array<Record<string, unknown>>;
+  flatline_intervals?: Array<Record<string, unknown>>;
+  baseline_step_events?: Array<Record<string, unknown>>;
+  dedup_resolved?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
 }
 
 export interface PolarizationRequest {
