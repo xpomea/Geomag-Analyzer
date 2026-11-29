@@ -45,14 +45,19 @@ def _load_station_series_for_worker(
     d0_deg: float,
     start_utc: str | None,
     end_utc: str | None,
+    parquet_path: Path | None = None,
 ) -> tuple[Any, Any]:
     import numpy as np
     import pandas as pd
 
     from geomag_core import rotate_xyz_to_magnetic
 
-    parquet_path = processed_dir / "geomag" / f"{episode_id}.parquet"
-    df = pd.read_parquet(parquet_path, filters=[("station_iaga", "==", station_iaga)])
+    target_parquet = (
+        Path(parquet_path)
+        if parquet_path is not None
+        else processed_dir / "geomag" / f"{episode_id}.parquet"
+    )
+    df = pd.read_parquet(target_parquet, filters=[("station_iaga", "==", station_iaga)])
     if df.empty:
         raise ValueError(f"Station {station_iaga} has no data in episode {episode_id}.")
     df = df.sort_values("timestamp_utc")
@@ -139,6 +144,9 @@ def execute_wtc_job(
         n_surrogates = int(params["n_surrogates"])
         _emit_progress(0, max(1, n_surrogates), "cwt_wtc")
 
+        raw_pq = params.get("geomag_parquet_path")
+        pq_path = Path(str(raw_pq)) if raw_pq else None
+
         _, arr_i = _load_station_series_for_worker(
             processed_dir,
             episode_id=params["episode_id"],
@@ -148,6 +156,7 @@ def execute_wtc_job(
             d0_deg=float(params["d0_deg_i"]),
             start_utc=params.get("start_utc"),
             end_utc=params.get("end_utc"),
+            parquet_path=pq_path,
         )
         _, arr_j = _load_station_series_for_worker(
             processed_dir,
@@ -158,6 +167,7 @@ def execute_wtc_job(
             d0_deg=float(params["d0_deg_j"]),
             start_utc=params.get("start_utc"),
             end_utc=params.get("end_utc"),
+            parquet_path=pq_path,
         )
 
         res = compute_xwt_wtc(

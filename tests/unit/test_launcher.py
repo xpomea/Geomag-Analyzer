@@ -279,7 +279,9 @@ def test_packaging_spec_meets_phase7_contracts():
     assert "PROCESSED_DIR" in spec_text
     assert "FRONTEND_DIST_DIR" in spec_text
     assert "geomag_analyzer.ico" in spec_text
-    assert "multipart" not in spec_text
+    assert 'collect_submodules("geomag_etl")' in spec_text
+    assert '"multipart"' in spec_text
+    assert '"python_multipart"' in spec_text
 
 
 def test_frontend_dist_is_100_percent_offline_with_world_topojson():

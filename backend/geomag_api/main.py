@@ -14,6 +14,7 @@ import geomag_core as gc
 from . import (
     routes_catalog,
     routes_cross,
+    routes_episodes,
     routes_jobs,
     routes_polarization,
     routes_timeseries,
@@ -34,7 +35,10 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
-        store = DataStore(cfg.processed_dir)
+        store = DataStore(
+            cfg.processed_dir,
+            custom_episodes_dir=cfg.custom_episodes_dir,
+        )
         cache = CacheManager(
             user_cache_dir=cfg.user_cache_dir,
             runtime_db_path=cfg.runtime_db_path,
@@ -102,6 +106,7 @@ def create_app(settings: ApiSettings | None = None) -> FastAPI:
         return ShutdownResponse(status="shutting_down", message="Server shutdown triggered.")
 
     application.include_router(routes_catalog.router)
+    application.include_router(routes_episodes.router)
     application.include_router(routes_timeseries.router)
     application.include_router(routes_polarization.router)
     application.include_router(routes_cross.router)

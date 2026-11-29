@@ -83,6 +83,7 @@ def _build_space_weather_response(
         end_utc=end_utc,
     )
     solar1_out = Solar1Series(
+        available=bool(sw.get("available", True)),
         timestamps_utc=timestamps_to_iso(sw["timestamps_utc"]),
         time_frame=sw["time_frame"],
         shift_mode=sw["shift_mode"],
@@ -91,7 +92,7 @@ def _build_space_weather_response(
         series={k: to_json_list(v) for k, v in sw["series"].items()},
         swips_flags=to_json_list(sw["swips_flags"]),
         is_swips_valid=to_json_list(sw["is_swips_valid"]),
-        warning=sw["warning"],
+        warning=sw.get("warning"),
     )
 
     omni_out = None
@@ -116,6 +117,7 @@ def _build_space_weather_response(
             uncorrected_cpm=to_json_list(ou["uncorrected_cpm"]),
             pressure_mbar=to_json_list(ou["pressure_mbar"]),
             delta_n_pct=to_json_list(ou["delta_n_pct"]),
+            warning=ou.get("warning"),
         )
 
     return SpaceWeatherResponse(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
 import threading
@@ -14,6 +15,8 @@ import numpy as np
 import pandas as pd
 
 from geomag_core import compute_quiet_declination_rad, rotate_xyz_to_magnetic
+
+logger = logging.getLogger(__name__)
 
 _SWIPS_FLAGS_WARNING = (
     "SOLAR-1 SWiPS flag bits {0,1,2,3,8,10,11,16} are undocumented in NOAA README "
@@ -255,11 +258,23 @@ def _clean_record(row: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
-class DataStore:
-    """Thread-safe, strictly read-only repository of normalized storm datasets."""
+def _ensure_utc_index(col: Any) -> pd.DatetimeIndex:
+    idx = pd.to_datetime(col, utc=True)
+    return pd.DatetimeIndex(idx).tz_convert("UTC")
 
-    def __init__(self, processed_dir: Path) -> None:
+
+class DataStore:
+    """Thread-safe repository combining built-in processed data and custom episodes."""
+
+    def __init__(
+        self,
+        processed_dir: Path,
+        custom_episodes_dir: Path | None = None,
+    ) -> None:
         self.processed_dir = Path(processed_dir)
+        self.custom_episodes_dir: Path | None = (
+            Path(custom_episodes_dir) if custom_episodes_dir is not None else None
+        )
         self.catalog_db_path = self.processed_dir / "catalog.sqlite"
         if not self.catalog_db_path.exists():
             raise FileNotFoundError(
@@ -268,6 +283,7 @@ class DataStore:
         self._lock = threading.RLock()
         self._geomag_cache: dict[str, pd.DataFrame] = {}
         self._d0_cache: dict[tuple[str, str], float] = {}
+        self._custom_sw_cache: dict[tuple[str, str], pd.DataFrame] = {}
         self._solar1_df: pd.DataFrame | None = None
         self._omni_df: pd.DataFrame | None = None
         self._oulu_df: pd.DataFrame | None = None
@@ -276,10 +292,12 @@ class DataStore:
         self._stations: list[dict[str, Any]] = []
         self._availability: list[dict[str, Any]] = []
         self._metadata: dict[str, Any] = {}
+        self._episodes_by_id: dict[str, dict[str, Any]] = {}
+        self._stations_by_code: dict[str, dict[str, Any]] = {}
+        self._builtin_episode_ids: frozenset[str] = frozenset()
+        self._custom_episode_dirs: dict[str, Path] = {}
+        self._custom_content_sha256: dict[str, str] = {}
         self._load_catalog_readonly()
-
-        self._episodes_by_id = {ep["episode_id"]: ep for ep in self._episodes}
-        self._stations_by_code = {st["iaga_code"]: st for st in self._stations}
 
     def _load_catalog_readonly(self) -> None:
         uri = self.catalog_db_path.resolve().as_uri() + "?mode=ro"
@@ -287,17 +305,24 @@ class DataStore:
         try:
             ep_df = pd.read_sql_query("SELECT * FROM episodes ORDER BY start_utc", conn)
             ep_df["omni_available"] = ep_df["omni_available"].astype(bool)
-            self._episodes = [_clean_record(r) for r in ep_df.to_dict(orient="records")]
+            builtin_episodes: list[dict[str, Any]] = []
+            for row in ep_df.to_dict(orient="records"):
+                ep_clean = _clean_record(row)
+                ep_clean["source"] = "builtin"
+                ep_clean["solar1_available"] = True
+                ep_clean["oulu_available"] = True
+                ep_clean["qc_summary"] = None
+                builtin_episodes.append(ep_clean)
 
             st_df = pd.read_sql_query("SELECT * FROM stations ORDER BY iaga_code", conn)
             st_df["has_baseline"] = st_df["has_baseline"].astype(bool)
-            self._stations = [_clean_record(r) for r in st_df.to_dict(orient="records")]
+            builtin_stations = [_clean_record(r) for r in st_df.to_dict(orient="records")]
 
             av_df = pd.read_sql_query(
                 "SELECT * FROM availability ORDER BY episode_id, station_iaga, file_date",
                 conn,
             )
-            self._availability = [_clean_record(r) for r in av_df.to_dict(orient="records")]
+            merged_availability = [_clean_record(r) for r in av_df.to_dict(orient="records")]
 
             meta_rows = conn.execute("SELECT key, value FROM dataset_metadata").fetchall()
             parsed_meta: dict[str, Any] = {}
@@ -306,18 +331,192 @@ class DataStore:
                     parsed_meta[str(k)] = json.loads(v)
                 except (TypeError, json.JSONDecodeError):
                     parsed_meta[str(k)] = v
-            self._metadata = parsed_meta
         finally:
             conn.close()
 
+        builtin_ids = frozenset(str(ep["episode_id"]) for ep in builtin_episodes)
+        stations_by_code: dict[str, dict[str, Any]] = {
+            str(st["iaga_code"]): st for st in builtin_stations
+        }
+        merged_episodes = list(builtin_episodes)
+        custom_dirs: dict[str, Path] = {}
+        custom_shas: dict[str, str] = {}
+
+        if self.custom_episodes_dir is not None and self.custom_episodes_dir.is_dir():
+            for ep_dir in sorted(self.custom_episodes_dir.iterdir(), key=lambda p: p.name):
+                if not ep_dir.is_dir() or ep_dir.name.startswith("."):
+                    continue
+                manifest_path = ep_dir / "episode_manifest.json"
+                geomag_path = ep_dir / "geomag.parquet"
+                if not manifest_path.is_file() or not geomag_path.is_file():
+                    logger.warning(
+                        "Skipping incomplete custom episode dir %s "
+                        "(missing manifest or geomag.parquet).",
+                        ep_dir,
+                    )
+                    continue
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    if not isinstance(manifest, dict):
+                        raise ValueError("Manifest root must be a JSON object.")
+                    ep_id = str(manifest["episode_id"]).strip()
+                    if not ep_id or ep_id != ep_dir.name:
+                        raise ValueError(
+                            f"Manifest episode_id {ep_id!r} != directory {ep_dir.name!r}."
+                        )
+                    if ep_id in builtin_ids or ep_id in custom_dirs:
+                        raise ValueError(f"Duplicate or built-in colliding episode_id {ep_id!r}.")
+                    start_utc = str(manifest["start_utc"])
+                    end_utc = str(manifest["end_utc"])
+                    n_minutes = int(manifest["n_minutes"])
+                    n_days = int(manifest["n_days"])
+                except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                    logger.warning(
+                        "Skipping corrupt custom episode manifest %s: %s",
+                        manifest_path,
+                        exc,
+                    )
+                    continue
+
+                solar1_avail = (
+                    bool(manifest.get("solar1_available", False))
+                    and (ep_dir / "solar1_l1_1min.parquet").is_file()
+                )
+                omni_avail = (
+                    bool(manifest.get("omni_available", False))
+                    and (ep_dir / "omni_bsn_1min.parquet").is_file()
+                )
+                oulu_avail = (
+                    bool(manifest.get("oulu_available", False))
+                    and (ep_dir / "oulu_nm_1min.parquet").is_file()
+                )
+                qc_summary = (
+                    dict(manifest["qc_summary"])
+                    if isinstance(manifest.get("qc_summary"), dict)
+                    else None
+                )
+                ep_rec = _clean_record(
+                    {
+                        "episode_id": ep_id,
+                        "label": str(manifest.get("label") or ep_id),
+                        "start_utc": start_utc,
+                        "end_utc": end_utc,
+                        "n_minutes": n_minutes,
+                        "n_days": n_days,
+                        "omni_available": omni_avail,
+                        "oulu_baseline_cpm": (
+                            manifest.get("oulu_baseline_cpm") if oulu_avail else None
+                        ),
+                        "solar1_available": solar1_avail,
+                        "oulu_available": oulu_avail,
+                        "source": "custom",
+                        "qc_summary": qc_summary,
+                    }
+                )
+                merged_episodes.append(ep_rec)
+                custom_dirs[ep_id] = ep_dir
+                sha_val = manifest.get("content_sha256")
+                if isinstance(sha_val, str) and sha_val:
+                    custom_shas[ep_id] = sha_val
+
+                raw_stations = manifest.get("stations")
+                if isinstance(raw_stations, list):
+                    for st_raw in raw_stations:
+                        if not isinstance(st_raw, dict):
+                            continue
+                        code = str(st_raw.get("iaga_code", "")).strip().upper()
+                        if not code or code in stations_by_code:
+                            continue
+                        st_clean = _clean_record(dict(st_raw))
+                        st_clean["iaga_code"] = code
+                        st_clean["has_baseline"] = bool(st_clean.get("has_baseline", False))
+                        stations_by_code[code] = st_clean
+
+                raw_avail = manifest.get("availability")
+                if isinstance(raw_avail, list):
+                    for av_raw in raw_avail:
+                        if not isinstance(av_raw, dict):
+                            continue
+                        av_clean = _clean_record(dict(av_raw))
+                        av_clean["episode_id"] = ep_id
+                        merged_availability.append(av_clean)
+
+        merged_episodes.sort(key=lambda r: (str(r["start_utc"]), str(r["episode_id"])))
+        merged_stations = [stations_by_code[code] for code in sorted(stations_by_code.keys())]
+        merged_availability.sort(
+            key=lambda r: (
+                str(r.get("episode_id", "")),
+                str(r.get("station_iaga", "")),
+                str(r.get("file_date", "")),
+            )
+        )
+
+        with self._lock:
+            self._episodes = merged_episodes
+            self._stations = merged_stations
+            self._availability = merged_availability
+            self._metadata = parsed_meta
+            self._episodes_by_id = {ep["episode_id"]: ep for ep in merged_episodes}
+            self._stations_by_code = {st["iaga_code"]: st for st in merged_stations}
+            self._builtin_episode_ids = builtin_ids
+            self._custom_episode_dirs = custom_dirs
+            self._custom_content_sha256 = custom_shas
+
+    def reload(self) -> None:
+        """Atomically clear per-episode caches and reload built-in + custom catalogs."""
+        with self._lock:
+            self._geomag_cache.clear()
+            self._d0_cache.clear()
+            self._custom_sw_cache.clear()
+            self._load_catalog_readonly()
+
+    def get_builtin_episode_ids(self) -> frozenset[str]:
+        with self._lock:
+            return self._builtin_episode_ids
+
+    def get_custom_episode_dir(self, episode_id: str) -> Path | None:
+        with self._lock:
+            return self._custom_episode_dirs.get(episode_id)
+
+    def get_episode_content_sha256(self, episode_id: str) -> str | None:
+        """Return manifest content_sha256 for custom episodes, or None for built-in episodes."""
+        with self._lock:
+            return self._custom_content_sha256.get(episode_id)
+
+    def resolve_geomag_parquet_path(self, episode_id: str) -> Path:
+        """Return exact Parquet path for either built-in or custom episode."""
+        ep = self.require_episode(episode_id)
+        if ep.get("source") == "custom":
+            with self._lock:
+                ep_dir = self._custom_episode_dirs.get(episode_id)
+            if ep_dir is None:
+                raise NotFoundError(f"Custom directory not registered for {episode_id!r}")
+            return ep_dir / "geomag.parquet"
+        return self.processed_dir / "geomag" / f"{episode_id}.parquet"
+
+    def get_episode_qc_report(self, episode_id: str) -> dict[str, Any] | None:
+        """Load qc_report.json for a custom episode if present, else None."""
+        ep = self.require_episode(episode_id)
+        if ep.get("source") != "custom":
+            return None
+        ep_dir = self.get_custom_episode_dir(episode_id)
+        if ep_dir is None:
+            return None
+        qc_path = ep_dir / "qc_report.json"
+        if not qc_path.is_file():
+            return None
+        return json.loads(qc_path.read_text(encoding="utf-8"))
+
     def get_episodes(self) -> list[dict[str, Any]]:
-        return [dict(ep) for ep in self._episodes]
+        with self._lock:
+            return [dict(ep) for ep in self._episodes]
 
     def get_stations(self, station_type: str | None = None) -> list[dict[str, Any]]:
-        if station_type is None:
-            return [dict(st) for st in self._stations]
-        t_norm = station_type.strip().lower()
-        return [dict(st) for st in self._stations if st["station_type"].lower() == t_norm]
+        with self._lock:
+            if station_type is None:
+                return [dict(st) for st in self._stations]
+            t_norm = station_type.strip().lower()
+            return [dict(st) for st in self._stations if st["station_type"].lower() == t_norm]
 
     def get_availability(
         self,
@@ -325,30 +524,34 @@ class DataStore:
         episode_id: str | None = None,
         station_iaga: str | None = None,
     ) -> list[dict[str, Any]]:
-        rows = self._availability
-        if episode_id is not None:
-            self.require_episode(episode_id)
-            rows = [r for r in rows if r["episode_id"] == episode_id]
-        if station_iaga is not None:
-            code = self.require_station(station_iaga)["iaga_code"]
-            rows = [r for r in rows if r["station_iaga"] == code]
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self._availability
+            if episode_id is not None:
+                self.require_episode(episode_id)
+                rows = [r for r in rows if r["episode_id"] == episode_id]
+            if station_iaga is not None:
+                code = self.require_station(station_iaga)["iaga_code"]
+                rows = [r for r in rows if r["station_iaga"] == code]
+            return [dict(r) for r in rows]
 
     def get_metadata(self) -> dict[str, Any]:
-        return dict(self._metadata)
+        with self._lock:
+            return dict(self._metadata)
 
     def require_episode(self, episode_id: str) -> dict[str, Any]:
-        ep = self._episodes_by_id.get(episode_id)
-        if ep is None:
-            raise NotFoundError(f"Unknown episode_id {episode_id!r}")
-        return dict(ep)
+        with self._lock:
+            ep = self._episodes_by_id.get(episode_id)
+            if ep is None:
+                raise NotFoundError(f"Unknown episode_id {episode_id!r}")
+            return dict(ep)
 
     def require_station(self, station_iaga: str) -> dict[str, Any]:
         code = station_iaga.strip().upper()
-        st = self._stations_by_code.get(code)
-        if st is None:
-            raise NotFoundError(f"Unknown station {station_iaga!r}")
-        return dict(st)
+        with self._lock:
+            st = self._stations_by_code.get(code)
+            if st is None:
+                raise NotFoundError(f"Unknown station {station_iaga!r}")
+            return dict(st)
 
     def require_magnetometer(self, station_iaga: str) -> dict[str, Any]:
         st = self.require_station(station_iaga)
@@ -360,14 +563,34 @@ class DataStore:
         return st
 
     def _get_geomag_df(self, episode_id: str) -> pd.DataFrame:
-        self.require_episode(episode_id)
+        path = self.resolve_geomag_parquet_path(episode_id)
         with self._lock:
             df = self._geomag_cache.get(episode_id)
             if df is None:
-                path = self.processed_dir / "geomag" / f"{episode_id}.parquet"
                 df = pd.read_parquet(path)
-                df["timestamp_utc"] = pd.DatetimeIndex(df["timestamp_utc"]).tz_convert("UTC")
+                df["timestamp_utc"] = _ensure_utc_index(df["timestamp_utc"])
                 self._geomag_cache[episode_id] = df
+            return df
+
+    def _get_custom_aux_df(
+        self,
+        episode_id: str,
+        kind: str,
+        filename: str,
+    ) -> pd.DataFrame | None:
+        with self._lock:
+            cached = self._custom_sw_cache.get((episode_id, kind))
+            if cached is not None:
+                return cached
+            ep_dir = self._custom_episode_dirs.get(episode_id)
+            if ep_dir is None:
+                return None
+            path = ep_dir / filename
+            if not path.is_file():
+                return None
+            df = pd.read_parquet(path)
+            df["timestamp_utc"] = _ensure_utc_index(df["timestamp_utc"])
+            self._custom_sw_cache[(episode_id, kind)] = df
             return df
 
     def _get_solar1_df(self) -> pd.DataFrame:
@@ -376,7 +599,7 @@ class DataStore:
                 df = pd.read_parquet(
                     self.processed_dir / "solar_wind" / "solar1_l1_1min.parquet"
                 )
-                df["timestamp_utc"] = pd.DatetimeIndex(df["timestamp_utc"]).tz_convert("UTC")
+                df["timestamp_utc"] = _ensure_utc_index(df["timestamp_utc"])
                 self._solar1_df = df
             return self._solar1_df
 
@@ -386,7 +609,7 @@ class DataStore:
                 df = pd.read_parquet(
                     self.processed_dir / "solar_wind" / "omni_bsn_1min.parquet"
                 )
-                df["timestamp_utc"] = pd.DatetimeIndex(df["timestamp_utc"]).tz_convert("UTC")
+                df["timestamp_utc"] = _ensure_utc_index(df["timestamp_utc"])
                 self._omni_df = df
             return self._omni_df
 
@@ -396,7 +619,7 @@ class DataStore:
                 df = pd.read_parquet(
                     self.processed_dir / "cosmic_rays" / "oulu_nm_1min.parquet"
                 )
-                df["timestamp_utc"] = pd.DatetimeIndex(df["timestamp_utc"]).tz_convert("UTC")
+                df["timestamp_utc"] = _ensure_utc_index(df["timestamp_utc"])
                 self._oulu_df = df
             return self._oulu_df
 
@@ -579,8 +802,8 @@ class DataStore:
         start_utc: str | None = None,
         end_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Load SOLAR-1 L1 data with optional ballistic or manual propagation shift to BSN."""
-        self.require_episode(episode_id)
+        """Load SOLAR-1 L1 data with optional shift, or an empty unavailable record."""
+        ep = self.require_episode(episode_id)
         mode = shift_mode.strip().lower()
         if mode not in ("l1_raw", "ballistic_auto", "manual"):
             raise ValueError(
@@ -588,18 +811,49 @@ class DataStore:
                 "expected 'l1_raw', 'ballistic_auto', or 'manual'."
             )
 
-        df_all = self._get_solar1_df()
-        ep_df = df_all[df_all["episode_id"] == episode_id].sort_values("timestamp_utc")
-        ep_ts = pd.DatetimeIndex(ep_df["timestamp_utc"]).tz_convert("UTC")
+        ep_df: pd.DataFrame | None = None
+        if bool(ep.get("solar1_available", True)):
+            if ep.get("source") == "custom":
+                ep_df = self._get_custom_aux_df(episode_id, "solar1", "solar1_l1_1min.parquet")
+            else:
+                df_all = self._get_solar1_df()
+                ep_df = df_all[df_all["episode_id"] == episode_id]
+
+        if not bool(ep.get("solar1_available", True)) or ep_df is None or ep_df.empty:
+            ep_ts = pd.date_range(ep["start_utc"], ep["end_utc"], freq="1min", tz="UTC")
+            sl_mask = slice_utc_mask(ep_ts, start_utc, end_utc)
+            target_ts = ep_ts[sl_mask]
+            n_out = len(target_ts)
+            return {
+                "available": False,
+                "timestamps_utc": target_ts,
+                "time_frame": "L1",
+                "shift_mode": mode,
+                "ref_distance_km": float(ref_distance_km),
+                "propagation_delay_min": np.full(n_out, np.nan, dtype=np.float64),
+                "series": {},
+                "swips_flags": np.array([None] * n_out, dtype=object),
+                "is_swips_valid": np.zeros(n_out, dtype=bool),
+                "warning": f"SOLAR-1 L1 data are not available for {episode_id}.",
+            }
+
+        ep_df = ep_df.sort_values("timestamp_utc")
+        ep_ts = _ensure_utc_index(ep_df["timestamp_utc"])
         sl_mask = slice_utc_mask(ep_ts, start_utc, end_utc)
         target_ts = ep_ts[sl_mask]
 
         if mode == "l1_raw":
             series_map = {
-                col: ep_df[col].to_numpy(dtype=np.float64)[sl_mask]
+                col: (
+                    ep_df[col].to_numpy(dtype=np.float64)[sl_mask]
+                    if col in ep_df.columns
+                    else np.full(len(target_ts), np.nan, dtype=np.float64)
+                )
                 for col in _SOLAR1_NUMERIC_COLS
             }
-            flags_out = ep_df["swips_flags"].to_numpy()[sl_mask]
+            raw_flags = ep_df["swips_flags"]
+            flags_obj = raw_flags.astype("object").where(raw_flags.notna(), None).to_numpy()
+            flags_out = flags_obj[sl_mask]
             valid_out = ep_df["is_swips_valid"].to_numpy(dtype=bool)[sl_mask]
             delay_out = np.zeros(len(target_ts), dtype=np.float64)
             time_frame = "L1"
@@ -623,10 +877,14 @@ class DataStore:
                 target_ts.as_unit("ns").astype("int64").to_numpy(dtype=np.float64) / 1e9
             )
             series_map = {
-                col: _resample_monotonic_series(
-                    t_arr_sec,
-                    ep_df[col].to_numpy(dtype=np.float64),
-                    t_target_sec,
+                col: (
+                    _resample_monotonic_series(
+                        t_arr_sec,
+                        ep_df[col].to_numpy(dtype=np.float64),
+                        t_target_sec,
+                    )
+                    if col in ep_df.columns
+                    else np.full(len(target_ts), np.nan, dtype=np.float64)
                 )
                 for col in _SOLAR1_NUMERIC_COLS
             }
@@ -638,6 +896,7 @@ class DataStore:
             time_frame = f"L1_shifted_{mode}"
 
         return {
+            "available": True,
             "timestamps_utc": target_ts,
             "time_frame": time_frame,
             "shift_mode": mode,
@@ -656,25 +915,39 @@ class DataStore:
         start_utc: str | None = None,
         end_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Load OMNI_1min (BSN) data for episode if covered (Oct 4-5, Oct 9-11)."""
+        """Load OMNI_1min (BSN) data for built-in or custom episodes when available."""
         ep = self.require_episode(episode_id)
-        if not bool(ep["omni_available"]):
+        is_custom = ep.get("source") == "custom"
+
+        sub: pd.DataFrame | None = None
+        if bool(ep.get("omni_available", False)):
+            if is_custom:
+                sub = self._get_custom_aux_df(episode_id, "omni", "omni_bsn_1min.parquet")
+            else:
+                df_all = self._get_omni_df()
+                sub = df_all[df_all["episode_id"] == episode_id]
+
+        if not bool(ep.get("omni_available", False)) or sub is None or sub.empty:
             ep_ts = pd.date_range(ep["start_utc"], ep["end_utc"], freq="1min", tz="UTC")
             sl_mask = slice_utc_mask(ep_ts, start_utc, end_utc)
+            warning = (
+                f"OMNI_1min (BSN) data are not available for {episode_id}."
+                if is_custom
+                else (
+                    f"OMNI_1min (BSN) data are not available for {episode_id} "
+                    "(coverage: Oct 4-5 and Oct 9-11 only)."
+                )
+            )
             return {
                 "available": False,
                 "time_frame": "BSN",
                 "timestamps_utc": ep_ts[sl_mask],
                 "series": {},
-                "warning": (
-                    f"OMNI_1min (BSN) data are not available for {episode_id} "
-                    "(coverage: Oct 4-5 and Oct 9-11 only)."
-                ),
+                "warning": warning,
             }
 
-        df_all = self._get_omni_df()
-        sub = df_all[df_all["episode_id"] == episode_id].sort_values("timestamp_utc")
-        ep_ts = pd.DatetimeIndex(sub["timestamp_utc"]).tz_convert("UTC")
+        sub = sub.sort_values("timestamp_utc")
+        ep_ts = _ensure_utc_index(sub["timestamp_utc"])
         sl_mask = slice_utc_mask(ep_ts, start_utc, end_utc)
         series_map = {
             col: sub[col].to_numpy(dtype=np.float64)[sl_mask]
@@ -696,11 +969,37 @@ class DataStore:
         start_utc: str | None = None,
         end_utc: str | None = None,
     ) -> dict[str, Any]:
-        """Load OULU Neutron Monitor 1-min count rate and delta_n_pct variations."""
+        """Load OULU Neutron Monitor 1-min count rate and delta_n_pct variations when available."""
         ep = self.require_episode(episode_id)
-        df_all = self._get_oulu_df()
-        sub = df_all[df_all["episode_id"] == episode_id].sort_values("timestamp_utc")
-        ep_ts = pd.DatetimeIndex(sub["timestamp_utc"]).tz_convert("UTC")
+        is_custom = ep.get("source") == "custom"
+
+        sub: pd.DataFrame | None = None
+        if bool(ep.get("oulu_available", True)):
+            if is_custom:
+                sub = self._get_custom_aux_df(episode_id, "oulu", "oulu_nm_1min.parquet")
+            else:
+                df_all = self._get_oulu_df()
+                sub = df_all[df_all["episode_id"] == episode_id]
+
+        if not bool(ep.get("oulu_available", True)) or sub is None or sub.empty:
+            ep_ts = pd.date_range(ep["start_utc"], ep["end_utc"], freq="1min", tz="UTC")
+            sl_mask = slice_utc_mask(ep_ts, start_utc, end_utc)
+            target_ts = ep_ts[sl_mask]
+            n_out = len(target_ts)
+            nan_arr = np.full(n_out, np.nan, dtype=np.float64)
+            return {
+                "available": False,
+                "timestamps_utc": target_ts,
+                "baseline_cpm": None,
+                "corrected_cpm": nan_arr,
+                "uncorrected_cpm": nan_arr.copy(),
+                "pressure_mbar": nan_arr.copy(),
+                "delta_n_pct": nan_arr.copy(),
+                "warning": f"OULU NM data are not available for {episode_id}.",
+            }
+
+        sub = sub.sort_values("timestamp_utc")
+        ep_ts = _ensure_utc_index(sub["timestamp_utc"])
         sl_mask = slice_utc_mask(ep_ts, start_utc, end_utc)
         return {
             "available": True,
@@ -710,4 +1009,5 @@ class DataStore:
             "uncorrected_cpm": sub["uncorrected_cpm"].to_numpy(dtype=np.float64)[sl_mask],
             "pressure_mbar": sub["pressure_mbar"].to_numpy(dtype=np.float64)[sl_mask],
             "delta_n_pct": sub["delta_n_pct"].to_numpy(dtype=np.float64)[sl_mask],
+            "warning": None,
         }

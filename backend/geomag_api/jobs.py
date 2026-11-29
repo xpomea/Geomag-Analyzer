@@ -246,6 +246,26 @@ class JobManager:
             finally:
                 conn.close()
 
+    def has_active_jobs_for_episode(self, episode_id: str) -> bool:
+        """Return True if any queued, running, or cancelling job targets episode_id."""
+        with self._lock:
+            conn = self.cache.connect_runtime()
+            try:
+                rows = conn.execute(
+                    "SELECT params_json FROM jobs "
+                    "WHERE status IN ('queued', 'running', 'cancelling')"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        params = json.loads(row["params_json"])
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(params, dict) and params.get("episode_id") == episode_id:
+                        return True
+                return False
+            finally:
+                conn.close()
+
     def submit_wtc_job(
         self,
         *,

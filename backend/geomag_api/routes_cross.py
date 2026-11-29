@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import Any
 
 from fastapi import APIRouter
@@ -56,6 +57,11 @@ def _get_or_compute_phase1(
         coord_frame=canon_frame,
         external_d0_deg=external_d0_deg,
     )
+    qc_params: dict[str, Any] = dict(_DEFAULT_QC_PARAMS)
+    ep_sha = store.get_episode_content_sha256(data.episode_id)
+    if ep_sha is not None:
+        qc_params["episode_sha256"] = ep_sha
+
     cache_key = build_phase1_cache_key(
         gc.__version__,
         episode_id=data.episode_id,
@@ -67,7 +73,7 @@ def _get_or_compute_phase1(
         M=M,
         window_samples=window_samples,
         step_samples=step_samples,
-        qc_params=_DEFAULT_QC_PARAMS,
+        qc_params=qc_params,
     )
     params: dict[str, Any] = {
         "episode_id": data.episode_id,
@@ -79,12 +85,11 @@ def _get_or_compute_phase1(
         "M": int(M),
         "window_samples": int(window_samples),
         "step_samples": int(step_samples),
-        "qc_params": _DEFAULT_QC_PARAMS,
+        "qc_params": qc_params,
     }
-    return cache.get_or_compute_phase1(
-        cache_key,
-        params,
-        lambda: compute_station_phase1_spectra(
+
+    def _compute_phase1() -> Phase1StationSpectra:
+        sp = compute_station_phase1_spectra(
             xyz[:, comp_idx],
             station_iaga=data.station_iaga,
             component=component,
@@ -97,8 +102,12 @@ def _get_or_compute_phase1(
             coord_frame=canon_frame,
             d0_deg=d0_deg,
             core_version=gc.__version__,
-        ),
-    )
+        )
+        if sp.cache_key != cache_key:
+            return replace(sp, cache_key=cache_key)
+        return sp
+
+    return cache.get_or_compute_phase1(cache_key, params, _compute_phase1)
 
 
 @router.post("/pair", response_model=WelchPairResponse)

@@ -448,6 +448,7 @@ async def test_async_httpx_transport_and_endpoints(tmp_path: Path):
     settings = ApiSettings(
         processed_dir=DEFAULT_PROCESSED_DIR,
         user_data_dir=tmp_path / "user_data",
+        custom_episodes_dir=tmp_path / "custom_episodes",
         max_workers=1,
     )
     app = create_app(settings)
@@ -476,6 +477,7 @@ def test_uvicorn_live_subprocess_smoke(tmp_path: Path):
 
     env = dict(os.environ)
     env["GEOMAG_USER_DATA_DIR"] = str(tmp_path / "uvicorn_user_data")
+    env["GEOMAG_CUSTOM_EPISODES_DIR"] = str(tmp_path / "uvicorn_custom_episodes")
 
     proc = subprocess.Popen(
         [

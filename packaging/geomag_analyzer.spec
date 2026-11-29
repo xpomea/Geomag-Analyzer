@@ -42,12 +42,15 @@ binaries += collect_dynamic_libs("clr_loader")
 
 hiddenimports = (
     collect_submodules("geomag_core")
+    + collect_submodules("geomag_etl")
     + collect_submodules("geomag_api")
     + collect_submodules("uvicorn")
     + collect_submodules("websockets")
     + [
         "anyio._backends._asyncio",
         "httptools",
+        "multipart",
+        "python_multipart",
         "webview.platforms.winforms",
         "webview.platforms.edgechromium",
         "clr",

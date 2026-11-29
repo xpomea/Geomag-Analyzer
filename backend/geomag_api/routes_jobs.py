@@ -92,6 +92,7 @@ def submit_wtc_job(
                 f"No contiguous finite subsegment of length >= {req.min_subsegment_samples}."
             )
 
+    ep_sha = store.get_episode_content_sha256(req.episode_id)
     qc_params: dict[str, Any] = {
         "d0_deg_i": round(float(d0_deg_i), 6),
         "d0_deg_j": round(float(d0_deg_j), 6),
@@ -99,6 +100,8 @@ def submit_wtc_job(
         "end_utc": req.end_utc,
         "min_subsegment_samples": int(req.min_subsegment_samples),
     }
+    if ep_sha is not None:
+        qc_params["episode_sha256"] = ep_sha
     cache_key = build_wtc_cache_key(
         gc.__version__,
         episode_id=req.episode_id,
@@ -136,6 +139,7 @@ def submit_wtc_job(
     }
     worker_params: dict[str, Any] = {
         "episode_id": req.episode_id,
+        "geomag_parquet_path": str(store.resolve_geomag_parquet_path(req.episode_id)),
         "station_i": data_i.station_iaga,
         "station_j": data_j.station_iaga,
         "component": req.component,
@@ -160,13 +164,15 @@ def submit_wtc_job(
     }
     reverse_cache_key: str | None = None
     if data_i.station_iaga != data_j.station_iaga:
-        rev_qc_params = {
+        rev_qc_params: dict[str, Any] = {
             "d0_deg_i": round(float(d0_deg_j), 6),
             "d0_deg_j": round(float(d0_deg_i), 6),
             "start_utc": req.start_utc,
             "end_utc": req.end_utc,
             "min_subsegment_samples": int(req.min_subsegment_samples),
         }
+        if ep_sha is not None:
+            rev_qc_params["episode_sha256"] = ep_sha
         reverse_cache_key = build_wtc_cache_key(
             gc.__version__,
             episode_id=req.episode_id,

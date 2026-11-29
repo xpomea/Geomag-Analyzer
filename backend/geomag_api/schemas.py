@@ -29,6 +29,10 @@ class EpisodeInfo(BaseModel):
     n_days: int
     omni_available: bool
     oulu_baseline_cpm: float | None = None
+    solar1_available: bool = True
+    oulu_available: bool = True
+    source: Literal["builtin", "custom"] = "builtin"
+    qc_summary: dict[str, Any] | None = None
 
 
 class StationInfo(BaseModel):
@@ -92,6 +96,7 @@ class GeomagTimeseriesResponse(BaseModel):
 
 
 class Solar1Series(BaseModel):
+    available: bool = True
     timestamps_utc: list[str]
     time_frame: str
     shift_mode: str
@@ -100,7 +105,7 @@ class Solar1Series(BaseModel):
     series: dict[str, list[float | None]]
     swips_flags: list[int | None]
     is_swips_valid: list[bool]
-    warning: str
+    warning: str | None = None
 
 
 class OmniSeries(BaseModel):
@@ -119,6 +124,7 @@ class OuluSeries(BaseModel):
     uncorrected_cpm: list[float | None]
     pressure_mbar: list[float | None]
     delta_n_pct: list[float | None]
+    warning: str | None = None
 
 
 class SpaceWeatherResponse(BaseModel):
@@ -126,6 +132,21 @@ class SpaceWeatherResponse(BaseModel):
     solar1: Solar1Series
     omni: OmniSeries | None = None
     oulu: OuluSeries | None = None
+
+
+class ImportEpisodeResponse(BaseModel):
+    episode: EpisodeInfo
+    stations_count: int
+    files_parsed: int
+    duplicates_resolved: int
+    qc_summary: dict[str, Any]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class DeleteEpisodeResponse(BaseModel):
+    episode_id: str
+    deleted: bool
+    invalidated_cache_entries: int
 
 
 class PolarizationRequest(BaseModel):

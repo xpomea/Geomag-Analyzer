@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -40,6 +41,10 @@ def test_launcher_browser_subprocess_lifecycle_wtc_cache_and_shutdown(tmp_path: 
             str(ready_file),
         ],
         cwd=str(REPO_ROOT),
+        env={
+            **os.environ,
+            "GEOMAG_CUSTOM_EPISODES_DIR": str(tmp_path / "launcher_custom_episodes"),
+        },
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )

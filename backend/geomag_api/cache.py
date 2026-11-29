@@ -235,3 +235,46 @@ class CacheManager:
                 ]
             finally:
                 conn.close()
+
+    def invalidate_episode(self, episode_id: str) -> int:
+        """Delete cached NPZ files and runtime.sqlite cache_index rows for one episode."""
+        removed = 0
+        with self._lock:
+            conn = self.connect_runtime()
+            try:
+                rows = conn.execute(
+                    "SELECT cache_key, category, file_path, params_json FROM cache_index"
+                ).fetchall()
+                matches: list[tuple[str, str, str]] = []
+                for row in rows:
+                    try:
+                        params = json.loads(row["params_json"])
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(params, dict) and params.get("episode_id") == episode_id:
+                        matches.append(
+                            (
+                                str(row["cache_key"]),
+                                str(row["category"]),
+                                str(row["file_path"]),
+                            )
+                        )
+
+                for cache_key, category, file_path_str in matches:
+                    with self._lock_for_key(cache_key):
+                        Path(file_path_str).unlink(missing_ok=True)
+                        if category in _VALID_CATEGORIES and len(cache_key) == 64:
+                            try:
+                                self.user_path_for(category, cache_key).unlink(missing_ok=True)
+                            except ValueError:
+                                pass
+                        conn.execute(
+                            "DELETE FROM cache_index WHERE cache_key = ?",
+                            (cache_key,),
+                        )
+                        removed += 1
+                if matches:
+                    conn.commit()
+            finally:
+                conn.close()
+        return removed

@@ -57,6 +57,20 @@ def resolve_default_user_data_dir() -> Path:
     return Path.home() / ".geomag_analyzer"
 
 
+def resolve_default_custom_episodes_dir(user_data_dir: Path) -> Path:
+    """Resolve writable custom_episodes directory for dev, portable, and installed modes."""
+    env_override = os.environ.get("GEOMAG_CUSTOM_EPISODES_DIR", "").strip()
+    if env_override:
+        return Path(env_override)
+    app_dir = get_app_dir()
+    local_custom = app_dir / "data" / "custom_episodes"
+    if not getattr(sys, "frozen", False):
+        return local_custom
+    if (app_dir / PORTABLE_MARKER_FILENAME).is_file() and _is_writable_target(local_custom):
+        return local_custom
+    return Path(user_data_dir) / "custom_episodes"
+
+
 @dataclass
 class ApiSettings:
     """Runtime configuration for FastAPI server, worker pool, cache, and local origin guard."""
@@ -69,6 +83,7 @@ class ApiSettings:
     max_active_jobs: int = 8
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1", "testserver")
     shutdown_callback: Callable[[], None] | None = None
+    custom_episodes_dir: Path | None = None
 
     def __post_init__(self) -> None:
         self.processed_dir = Path(self.processed_dir)
@@ -77,6 +92,10 @@ class ApiSettings:
             self.user_data_dir = resolve_default_user_data_dir()
         else:
             self.user_data_dir = Path(self.user_data_dir)
+        if self.custom_episodes_dir is None:
+            self.custom_episodes_dir = resolve_default_custom_episodes_dir(self.user_data_dir)
+        else:
+            self.custom_episodes_dir = Path(self.custom_episodes_dir)
 
     @property
     def catalog_db_path(self) -> Path:
@@ -101,6 +120,12 @@ class ApiSettings:
         )
         user_data_env = os.environ.get("GEOMAG_USER_DATA_DIR")
         user_data = Path(user_data_env) if user_data_env else resolve_default_user_data_dir()
+        custom_env = os.environ.get("GEOMAG_CUSTOM_EPISODES_DIR", "").strip()
+        custom_episodes = (
+            Path(custom_env)
+            if custom_env
+            else resolve_default_custom_episodes_dir(user_data)
+        )
         frontend_dist = Path(
             os.environ.get("GEOMAG_FRONTEND_DIST_DIR", str(bundle_root / "frontend" / "dist"))
         )
@@ -119,4 +144,5 @@ class ApiSettings:
             max_workers=max(1, max_workers),
             max_mc_surrogates=max(1, mc_cap),
             max_active_jobs=max(1, active_cap),
+            custom_episodes_dir=custom_episodes,
         )
