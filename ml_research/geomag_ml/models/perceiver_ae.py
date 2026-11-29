@@ -262,18 +262,31 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
         obs_mask: torch.Tensor,
         pair_geom: torch.Tensor | None,
         q_coords: torch.Tensor | None = None,
+        station_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """ONNX opset-17 native forward returning strictly `(y_hat, z)`."""
-        if q_coords is None:
-            if self.use_spatial_bias:
-                raise ValueError("q_coords must be provided.")
-            q_coords_eff = pair_geom
+        if not self.use_spatial_bias and pair_geom is not None and pair_geom.ndim == 3:
+            if q_coords is None:
+                q_coords_eff = pair_geom
+                station_ids_eff = station_ids
+            elif station_ids is None and not q_coords.is_floating_point():
+                q_coords_eff = pair_geom
+                station_ids_eff = q_coords
+            else:
+                raise ValueError(
+                    "Invalid arguments for PerceiverBottleneckAE.forward(use_spatial_bias=False)."
+                )
             pair_geom_eff = None
         else:
+            if q_coords is None:
+                raise ValueError("q_coords must be provided.")
             q_coords_eff = q_coords
-            pair_geom_eff = pair_geom
-        assert q_coords_eff is not None
-        z, _, _ = self.encode_stats(obs_tokens, obs_mask, pair_geom=pair_geom_eff, station_ids=None)
+            station_ids_eff = station_ids
+            pair_geom_eff = pair_geom if self.use_spatial_bias else None
+
+        z, _, _ = self.encode_stats(
+            obs_tokens, obs_mask, pair_geom=pair_geom_eff, station_ids=station_ids_eff
+        )
         y_hat = self.decode(z, q_coords_eff)
         return y_hat, z
 
@@ -486,45 +499,47 @@ class PerceiverBottleneckAE(nn.Module, BaseGeomagModel):
 
     def onnx_export_spec(self) -> dict[str, Any]:
         """Return opset-17 ONNX specification with dynamic `B`, `N_obs`, and `N_q` axes."""
+        input_names = ["obs_tokens", "obs_mask"]
+        input_dtypes: dict[str, str] = {
+            "obs_tokens": "float32",
+            "obs_mask": "bool",
+        }
+        dynamic_axes: dict[str, dict[int, str]] = {
+            "obs_tokens": {0: "B", 1: "N_obs"},
+            "obs_mask": {0: "B", 1: "N_obs"},
+            "q_coords": {0: "B", 1: "N_q"},
+            "y_hat": {0: "B", 1: "N_q"},
+            "z": {0: "B"},
+        }
+        sample_shapes: dict[str, list[int]] = {
+            "obs_tokens": [2, self.max_stations, self.d_in],
+            "obs_mask": [2, self.max_stations],
+        }
+
         if self.use_spatial_bias:
-            return {
-                "opset": 17,
-                "supported": True,
-                "input_names": ["obs_tokens", "obs_mask", "pair_geom", "q_coords"],
-                "output_names": ["y_hat", "z"],
-                "dynamic_axes": {
-                    "obs_tokens": {0: "B", 1: "N_obs"},
-                    "obs_mask": {0: "B", 1: "N_obs"},
-                    "pair_geom": {0: "B_or_1", 1: "N_obs", 2: "N_obs"},
-                    "q_coords": {0: "B", 1: "N_q"},
-                    "y_hat": {0: "B", 1: "N_q"},
-                    "z": {0: "B"},
-                },
-                "sample_shapes": {
-                    "obs_tokens": [2, self.max_stations, self.d_in],
-                    "obs_mask": [2, self.max_stations],
-                    "pair_geom": [1, self.max_stations, self.max_stations, 5],
-                    "q_coords": [2, self.max_stations, self.query_coord_dim],
-                },
-                "verified_max_abs_diff": None,
-            }
+            input_names.append("pair_geom")
+            input_dtypes["pair_geom"] = "float32"
+            dynamic_axes["pair_geom"] = {0: "B_or_1", 1: "N_obs", 2: "N_obs"}
+            sample_shapes["pair_geom"] = [1, self.max_stations, self.max_stations, 5]
+
+        input_names.append("q_coords")
+        input_dtypes["q_coords"] = "float32"
+        sample_shapes["q_coords"] = [2, self.max_stations, self.query_coord_dim]
+
+        if self.use_station_emb:
+            input_names.append("station_ids")
+            input_dtypes["station_ids"] = "int64"
+            dynamic_axes["station_ids"] = {0: "B", 1: "N_obs"}
+            sample_shapes["station_ids"] = [2, self.max_stations]
+
         return {
             "opset": 17,
             "supported": True,
-            "input_names": ["obs_tokens", "obs_mask", "q_coords"],
+            "input_names": input_names,
+            "input_dtypes": input_dtypes,
             "output_names": ["y_hat", "z"],
-            "dynamic_axes": {
-                "obs_tokens": {0: "B", 1: "N_obs"},
-                "obs_mask": {0: "B", 1: "N_obs"},
-                "q_coords": {0: "B", 1: "N_q"},
-                "y_hat": {0: "B", 1: "N_q"},
-                "z": {0: "B"},
-            },
-            "sample_shapes": {
-                "obs_tokens": [2, self.max_stations, self.d_in],
-                "obs_mask": [2, self.max_stations],
-                "q_coords": [2, self.max_stations, self.query_coord_dim],
-            },
+            "dynamic_axes": dynamic_axes,
+            "sample_shapes": sample_shapes,
             "verified_max_abs_diff": None,
         }
 

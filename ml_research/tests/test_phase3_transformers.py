@@ -416,6 +416,127 @@ def test_perceiver_trainer_smoke_and_bundle_roundtrip(
     assert abs(r1 - r2) < 1e-4
 
 
+def test_perceiver_station_emb_forward_and_onnx_parity() -> None:
+    """Regression test for ML-01: Perceiver forward() & onnx_export_spec() handle use_station_emb=True."""
+    import io
+    import onnx
+    import onnxruntime as ort
+
+    set_seed(101)
+    n_st = 12
+    for use_bias in (True, False):
+        model = PerceiverBottleneckAE(
+            d_in=9, d_out=3, latent_dim=4, time_cond_dim=2, bottleneck_mode="ae_decorr",
+            d_model=64, n_enc_layers=2, n_heads=4, d_ff=128, n_lat_queries=4, dropout=0.0,
+            use_spatial_bias=use_bias, use_station_emb=True, max_stations=n_st,
+            station_emb_dim=8, station_emb_dropout=0.0,
+        )
+        in_tr = [True] * 10 + [False, False]
+        model.set_in_train_stations(in_tr)
+        # Ensure learned embeddings differ strongly from <UNK> so missing station_ids causes large drift
+        with torch.no_grad():
+            model.encoder.station_emb.weight.copy_(
+                torch.arange((n_st + 1) * 8, dtype=torch.float32).reshape(n_st + 1, 8) * 0.25
+            )
+        model.eval()
+
+        spec = model.onnx_export_spec()
+        assert "station_ids" in spec["input_names"]
+        assert spec["input_dtypes"]["station_ids"] == "int64"
+        assert ("pair_geom" in spec["input_names"]) is use_bias
+
+        rng = np.random.default_rng(7)
+        b_len = 3
+        x_np = rng.normal(0.0, 1.0, size=(b_len, n_st, 3)).astype(np.float32)
+        obs_np = np.ones((b_len, n_st), dtype=bool)
+        obs_np[:, 10:] = False
+        obs_np[0, 3] = False
+        tgt_np = ~obs_np
+        coords_np = rng.uniform(35.0, 75.0, size=(n_st, 4)).astype(np.float32)
+        mlt_np = rng.uniform(0.0, 24.0, size=(b_len, n_st)).astype(np.float32)
+        tf_np = rng.normal(0.0, 1.0, size=(b_len, 4)).astype(np.float32)
+
+        y_pm = model.predict_masked(
+            x_np, obs_np, tgt_np, time_features=tf_np, mlt_hours=mlt_np, station_coords=coords_np
+        )
+        z_em = model.encode_masked(
+            x_np, obs_np, time_features=tf_np, mlt_hours=mlt_np, station_coords=coords_np
+        )
+
+        coords_t = torch.from_numpy(coords_np)
+        obs_t = torch.from_numpy(obs_np)
+        mlt_t = torch.from_numpy(mlt_np)
+        tokens_t = build_obs_tokens(torch.from_numpy(x_np), coords_t, mlt_t, obs_t)
+        c_t = model.select_time_cond(tf_np)
+        q_coords_t = build_station_coord_features(coords_t, mlt_t, c_time=c_t)
+        st_ids_t = torch.arange(n_st, dtype=torch.int64).unsqueeze(0).expand(b_len, n_st)
+
+        input_map: dict[str, torch.Tensor] = {
+            "obs_tokens": tokens_t,
+            "obs_mask": obs_t,
+            "q_coords": q_coords_t,
+            "station_ids": st_ids_t,
+        }
+        if use_bias:
+            input_map["pair_geom"] = compute_pair_geometry(coords_t, coords_t).unsqueeze(0)
+
+        onnx_args = tuple(input_map[name] for name in spec["input_names"])
+        with torch.no_grad():
+            y_fwd, z_fwd = model(*onnx_args)
+
+        assert float((torch.from_numpy(y_pm)[tgt_np] - y_fwd[tgt_np]).abs().max().item()) < 1e-5
+        assert float((torch.from_numpy(z_em) - z_fwd).abs().max().item()) < 1e-5
+
+        buf = io.BytesIO()
+        torch.onnx.export(
+            model,
+            onnx_args,
+            buf,
+            input_names=spec["input_names"],
+            output_names=spec["output_names"],
+            dynamic_axes=spec["dynamic_axes"],
+            opset_version=spec["opset"],
+            do_constant_folding=True,
+            dynamo=False,
+        )
+        proto = onnx.load_model_from_string(buf.getvalue())
+        onnx.checker.check_model(proto)
+        sess = ort.InferenceSession(buf.getvalue(), providers=["CPUExecutionProvider"])
+
+        feed_same = {name: val.numpy() for name, val in zip(spec["input_names"], onnx_args)}
+        ort_y, ort_z = sess.run(None, feed_same)
+        assert float(np.max(np.abs(y_fwd.numpy() - ort_y))) < 1e-4
+        assert float(np.max(np.abs(z_fwd.numpy() - ort_z))) < 1e-4
+
+        # Dynamic shape with unseen / out-of-range / -1 station IDs and N_obs=15, N_q=5
+        b2, n_obs2, n_q2 = 2, 15, 5
+        coords_dyn = torch.rand(n_obs2, 4) * 30.0
+        obs_dyn = torch.ones(b2, n_obs2, dtype=torch.bool)
+        obs_dyn[:, -2:] = False
+        tokens_dyn = torch.randn(b2, n_obs2, 9)
+        q_dyn = torch.randn(b2, n_q2, 8)
+        ids_dyn = torch.tensor(
+            [[0, 1, 2, 10, 11, -1, 15, 3, 4, 5, 6, 7, 8, 9, -1]] * b2,
+            dtype=torch.int64,
+        )
+        dyn_map: dict[str, torch.Tensor] = {
+            "obs_tokens": tokens_dyn,
+            "obs_mask": obs_dyn,
+            "q_coords": q_dyn,
+            "station_ids": ids_dyn,
+        }
+        if use_bias:
+            dyn_map["pair_geom"] = compute_pair_geometry(coords_dyn, coords_dyn).unsqueeze(0)
+        dyn_args = tuple(dyn_map[name] for name in spec["input_names"])
+        with torch.no_grad():
+            y_pt_dyn, z_pt_dyn = model(*dyn_args)
+        ort_y_dyn, ort_z_dyn = sess.run(
+            None, {name: val.numpy() for name, val in zip(spec["input_names"], dyn_args)}
+        )
+        assert float(np.max(np.abs(y_pt_dyn.numpy() - ort_y_dyn))) < 1e-4
+        assert float(np.max(np.abs(z_pt_dyn.numpy() - ort_z_dyn))) < 1e-4
+
+
 # ---------------------------------------------------------------------------
 # T3.3: Branch B — CrossAttentionVirtualMagnetometer (+ Zero-Shot)
 # ---------------------------------------------------------------------------
@@ -637,6 +758,128 @@ def test_cross_attn_trainer_smoke_zero_shot_and_bundle_roundtrip(
     zs_orig = float(metrics["eval_masks"]["zero_shot"]["heldout_zero_shot"]["global"]["vector_3d"]["rmse_nT"])
     zs_re = float(re_metrics["eval_masks"]["zero_shot"]["heldout_zero_shot"]["global"]["vector_3d"]["rmse_nT"])
     assert abs(zs_orig - zs_re) < 1e-4
+
+
+def test_cross_attn_station_emb_forward_and_onnx_parity() -> None:
+    """Regression test for ML-01: CrossAttn VM forward() & onnx_export_spec() handle use_station_emb=True."""
+    import io
+    import onnx
+    import onnxruntime as ort
+
+    set_seed(102)
+    n_st = 12
+    for use_bias in (True, False):
+        model = CrossAttentionVirtualMagnetometer(
+            d_in=9, d_out=3, time_cond_dim=2, d_model=64, n_enc_layers=2, n_cross_layers=2,
+            n_heads=4, d_ff=128, dropout=0.0, use_spatial_bias=use_bias,
+            use_station_emb=True, max_stations=n_st, station_emb_dim=8, station_emb_dropout=0.0,
+        )
+        in_tr = [True] * 9 + [False, False, False]
+        model.set_in_train_stations(in_tr)
+        with torch.no_grad():
+            model.encoder.station_emb.weight.copy_(
+                torch.arange((n_st + 1) * 8, dtype=torch.float32).reshape(n_st + 1, 8) * 0.25
+            )
+        model.eval()
+
+        spec = model.onnx_export_spec()
+        assert "k_station_ids" in spec["input_names"]
+        assert "q_station_ids" in spec["input_names"]
+        assert spec["input_dtypes"]["k_station_ids"] == "int64"
+        assert spec["input_dtypes"]["q_station_ids"] == "int64"
+        assert ("pair_geom" in spec["input_names"]) is use_bias
+        assert ("q_pair_geom" in spec["input_names"]) is use_bias
+
+        rng = np.random.default_rng(8)
+        b_len = 3
+        x_np = rng.normal(0.0, 1.0, size=(b_len, n_st, 3)).astype(np.float32)
+        obs_np = np.ones((b_len, n_st), dtype=bool)
+        obs_np[:, 9:] = False
+        obs_np[:, 2] = False
+        tgt_np = np.zeros((b_len, n_st), dtype=bool)
+        tgt_np[:, 2] = True
+        tgt_np[:, 9:] = True
+        coords_np = rng.uniform(35.0, 75.0, size=(n_st, 4)).astype(np.float32)
+        mlt_np = rng.uniform(0.0, 24.0, size=(b_len, n_st)).astype(np.float32)
+        tf_np = rng.normal(0.0, 1.0, size=(b_len, 4)).astype(np.float32)
+
+        y_pm = model.predict_masked(
+            x_np, obs_np, tgt_np, time_features=tf_np, mlt_hours=mlt_np, station_coords=coords_np
+        )
+
+        coords_t = torch.from_numpy(coords_np)
+        obs_t = torch.from_numpy(obs_np)
+        mlt_t = torch.from_numpy(mlt_np)
+        tokens_t = build_obs_tokens(torch.from_numpy(x_np), coords_t, mlt_t, obs_t)
+        c_t = model.select_time_cond(tf_np)
+        q_idx = torch.tensor([2, 9, 10, 11], dtype=torch.int64)
+        k_idx = torch.arange(n_st, dtype=torch.int64)
+        q_coords_t = build_station_coord_features(coords_t[q_idx], mlt_t[:, q_idx], c_time=c_t)
+        forb_t = build_attn_forbidden(obs_t, q_idx, k_idx)
+
+        input_map: dict[str, torch.Tensor] = {
+            "obs_tokens": tokens_t,
+            "obs_mask": obs_t,
+            "q_coords": q_coords_t,
+            "attn_forbidden": forb_t,
+            "k_station_ids": k_idx.unsqueeze(0).expand(b_len, n_st),
+            "q_station_ids": q_idx.unsqueeze(0).expand(b_len, q_idx.numel()),
+        }
+        if use_bias:
+            input_map["pair_geom"] = compute_pair_geometry(coords_t, coords_t).unsqueeze(0)
+            input_map["q_pair_geom"] = compute_pair_geometry(coords_t[q_idx], coords_t).unsqueeze(0)
+
+        onnx_args = tuple(input_map[name] for name in spec["input_names"])
+        with torch.no_grad():
+            y_fwd = model(*onnx_args)
+
+        assert float((torch.from_numpy(y_pm[:, q_idx, :]) - y_fwd).abs().max().item()) < 1e-5
+
+        buf = io.BytesIO()
+        torch.onnx.export(
+            model,
+            onnx_args,
+            buf,
+            input_names=spec["input_names"],
+            output_names=spec["output_names"],
+            dynamic_axes=spec["dynamic_axes"],
+            opset_version=spec["opset"],
+            do_constant_folding=True,
+            dynamo=False,
+        )
+        proto = onnx.load_model_from_string(buf.getvalue())
+        onnx.checker.check_model(proto)
+        sess = ort.InferenceSession(buf.getvalue(), providers=["CPUExecutionProvider"])
+
+        ort_y = sess.run(None, {name: val.numpy() for name, val in zip(spec["input_names"], onnx_args)})[0]
+        assert float(np.max(np.abs(y_fwd.numpy() - ort_y))) < 1e-4
+
+        # Dynamic Zero-Shot query shape (B=2, N_obs=15, N_q=3 with q_station_ids=-1)
+        b2, n_obs2, n_q2 = 2, 15, 3
+        coords_dyn = torch.rand(n_obs2, 4) * 30.0
+        q_coords_static_dyn = torch.rand(n_q2, 4) * 30.0
+        obs_dyn = torch.ones(b2, n_obs2, dtype=torch.bool)
+        obs_dyn[:, -3:] = False
+        k_ids_dyn = torch.arange(n_obs2, dtype=torch.int64).unsqueeze(0).expand(b2, n_obs2)
+        q_ids_dyn = torch.full((b2, n_q2), -1, dtype=torch.int64)
+        dyn_map: dict[str, torch.Tensor] = {
+            "obs_tokens": torch.randn(b2, n_obs2, 9),
+            "obs_mask": obs_dyn,
+            "q_coords": torch.randn(b2, n_q2, 8),
+            "attn_forbidden": build_attn_forbidden(obs_dyn, q_ids_dyn, k_ids_dyn),
+            "k_station_ids": k_ids_dyn,
+            "q_station_ids": q_ids_dyn,
+        }
+        if use_bias:
+            dyn_map["pair_geom"] = compute_pair_geometry(coords_dyn, coords_dyn).unsqueeze(0)
+            dyn_map["q_pair_geom"] = compute_pair_geometry(q_coords_static_dyn, coords_dyn).unsqueeze(0)
+        dyn_args = tuple(dyn_map[name] for name in spec["input_names"])
+        with torch.no_grad():
+            y_pt_dyn = model(*dyn_args)
+        ort_y_dyn = sess.run(
+            None, {name: val.numpy() for name, val in zip(spec["input_names"], dyn_args)}
+        )[0]
+        assert float(np.max(np.abs(y_pt_dyn.numpy() - ort_y_dyn))) < 1e-4
 
 
 # ---------------------------------------------------------------------------

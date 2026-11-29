@@ -206,25 +206,27 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
         q_station_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode observed stations and cross-attend to query stations with strict mask enforcement."""
-        if q_pair_geom is None and attn_forbidden is None:
-            if self.use_spatial_bias:
-                raise ValueError("q_pair_geom and attn_forbidden must be provided when use_spatial_bias=True.")
-            # Match 4-input ONNX signature (`obs_tokens, obs_mask, q_coords, attn_forbidden`)
+        if not self.use_spatial_bias and pair_geom is not None and pair_geom.ndim == 3:
+            # Compact ONNX signature without pair_geom / q_pair_geom:
+            # (obs_tokens, obs_mask, q_coords, attn_forbidden[, k_station_ids, q_station_ids])
             q_coords_eff = pair_geom
             attn_forbidden_eff = q_coords
             pair_geom_eff = None
             q_pair_geom_eff = None
+            k_ids_eff = q_pair_geom if k_station_ids is None else k_station_ids
+            q_ids_eff = attn_forbidden if q_station_ids is None else q_station_ids
         else:
             if attn_forbidden is None:
                 raise ValueError("attn_forbidden must be provided.")
             q_coords_eff = q_coords
             attn_forbidden_eff = attn_forbidden
-            pair_geom_eff = pair_geom
-            q_pair_geom_eff = q_pair_geom
+            pair_geom_eff = pair_geom if self.use_spatial_bias else None
+            q_pair_geom_eff = q_pair_geom if self.use_spatial_bias else None
+            k_ids_eff = k_station_ids
+            q_ids_eff = q_station_ids
 
-        assert q_coords_eff is not None
         h_obs = self.encoder(
-            obs_tokens, obs_mask, pair_geom=pair_geom_eff, station_ids=k_station_ids
+            obs_tokens, obs_mask, pair_geom=pair_geom_eff, station_ids=k_ids_eff
         )
         eff_forbidden = attn_forbidden_eff.bool() | (~obs_mask.bool()).unsqueeze(1)
         return self.decode_from_hidden(
@@ -232,7 +234,7 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
             q_coords_eff,
             q_pair_geom_eff,
             eff_forbidden,
-            q_station_ids=q_station_ids,
+            q_station_ids=q_ids_eff,
         )
 
     def predict_masked(
@@ -415,56 +417,60 @@ class CrossAttentionVirtualMagnetometer(nn.Module, BaseGeomagModel):
 
     def onnx_export_spec(self) -> dict[str, Any]:
         """Return opset-17 ONNX specification with dynamic `B`, `N_obs`, and `N_q` axes."""
+        input_names = ["obs_tokens", "obs_mask"]
+        input_dtypes: dict[str, str] = {
+            "obs_tokens": "float32",
+            "obs_mask": "bool",
+        }
+        dynamic_axes: dict[str, dict[int, str]] = {
+            "obs_tokens": {0: "B", 1: "N_obs"},
+            "obs_mask": {0: "B", 1: "N_obs"},
+            "q_coords": {0: "B", 1: "N_q"},
+            "attn_forbidden": {0: "B", 1: "N_q", 2: "N_obs"},
+            "y_hat": {0: "B", 1: "N_q"},
+        }
+        sample_shapes: dict[str, list[int]] = {
+            "obs_tokens": [2, self.max_stations, self.d_in],
+            "obs_mask": [2, self.max_stations],
+        }
+
         if self.use_spatial_bias:
-            return {
-                "opset": 17,
-                "supported": True,
-                "input_names": [
-                    "obs_tokens",
-                    "obs_mask",
-                    "pair_geom",
-                    "q_coords",
-                    "q_pair_geom",
-                    "attn_forbidden",
-                ],
-                "output_names": ["y_hat"],
-                "dynamic_axes": {
-                    "obs_tokens": {0: "B", 1: "N_obs"},
-                    "obs_mask": {0: "B", 1: "N_obs"},
-                    "pair_geom": {0: "B_or_1", 1: "N_obs", 2: "N_obs"},
-                    "q_coords": {0: "B", 1: "N_q"},
-                    "q_pair_geom": {0: "B_or_1", 1: "N_q", 2: "N_obs"},
-                    "attn_forbidden": {0: "B", 1: "N_q", 2: "N_obs"},
-                    "y_hat": {0: "B", 1: "N_q"},
-                },
-                "sample_shapes": {
-                    "obs_tokens": [2, self.max_stations, self.d_in],
-                    "obs_mask": [2, self.max_stations],
-                    "pair_geom": [1, self.max_stations, self.max_stations, 5],
-                    "q_coords": [2, 3, self.query_coord_dim],
-                    "q_pair_geom": [1, 3, self.max_stations, 5],
-                    "attn_forbidden": [2, 3, self.max_stations],
-                },
-                "verified_max_abs_diff": None,
-            }
+            input_names.append("pair_geom")
+            input_dtypes["pair_geom"] = "float32"
+            dynamic_axes["pair_geom"] = {0: "B_or_1", 1: "N_obs", 2: "N_obs"}
+            sample_shapes["pair_geom"] = [1, self.max_stations, self.max_stations, 5]
+
+        input_names.append("q_coords")
+        input_dtypes["q_coords"] = "float32"
+        sample_shapes["q_coords"] = [2, 3, self.query_coord_dim]
+
+        if self.use_spatial_bias:
+            input_names.append("q_pair_geom")
+            input_dtypes["q_pair_geom"] = "float32"
+            dynamic_axes["q_pair_geom"] = {0: "B_or_1", 1: "N_q", 2: "N_obs"}
+            sample_shapes["q_pair_geom"] = [1, 3, self.max_stations, 5]
+
+        input_names.append("attn_forbidden")
+        input_dtypes["attn_forbidden"] = "bool"
+        sample_shapes["attn_forbidden"] = [2, 3, self.max_stations]
+
+        if self.use_station_emb:
+            input_names.extend(["k_station_ids", "q_station_ids"])
+            input_dtypes["k_station_ids"] = "int64"
+            input_dtypes["q_station_ids"] = "int64"
+            dynamic_axes["k_station_ids"] = {0: "B", 1: "N_obs"}
+            dynamic_axes["q_station_ids"] = {0: "B", 1: "N_q"}
+            sample_shapes["k_station_ids"] = [2, self.max_stations]
+            sample_shapes["q_station_ids"] = [2, 3]
+
         return {
             "opset": 17,
             "supported": True,
-            "input_names": ["obs_tokens", "obs_mask", "q_coords", "attn_forbidden"],
+            "input_names": input_names,
+            "input_dtypes": input_dtypes,
             "output_names": ["y_hat"],
-            "dynamic_axes": {
-                "obs_tokens": {0: "B", 1: "N_obs"},
-                "obs_mask": {0: "B", 1: "N_obs"},
-                "q_coords": {0: "B", 1: "N_q"},
-                "attn_forbidden": {0: "B", 1: "N_q", 2: "N_obs"},
-                "y_hat": {0: "B", 1: "N_q"},
-            },
-            "sample_shapes": {
-                "obs_tokens": [2, self.max_stations, self.d_in],
-                "obs_mask": [2, self.max_stations],
-                "q_coords": [2, 3, self.query_coord_dim],
-                "attn_forbidden": [2, 3, self.max_stations],
-            },
+            "dynamic_axes": dynamic_axes,
+            "sample_shapes": sample_shapes,
             "verified_max_abs_diff": None,
         }
 
