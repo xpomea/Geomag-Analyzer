@@ -310,105 +310,20 @@ def despike_station_network(
     n_neighbors: int = 3,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """MAD/Hampel 1st-difference despiker with cross-station SC/substorm protection."""
-    cleaned = {k: np.asarray(v, dtype=np.float64).copy() for k, v in station_xyz.items()}
-    flags = {k: np.zeros(v.shape[0], dtype=bool) for k, v in cleaned.items()}
-    if not cleaned:
-        return cleaned, flags
+    from .qc import despike_station_network as _despike_station_network
 
-    d1_map: dict[str, np.ndarray] = {}
-    mad_map: dict[str, np.ndarray] = {}
-    for code, xyz in cleaned.items():
-        n_comp = xyz.shape[1]
-        d1 = np.diff(xyz, axis=0, prepend=np.nan)
-        mads = np.empty(n_comp, dtype=np.float64)
-        for c in range(n_comp):
-            col = d1[:, c]
-            fin = col[np.isfinite(col)]
-            if fin.size >= 10:
-                med = float(np.median(fin))
-                mads[c] = max(float(np.median(np.abs(fin - med))) * 1.4826, 0.5)
-            else:
-                mads[c] = 0.5
-        d1_map[code] = d1
-        mad_map[code] = mads
-
-    station_list = sorted(cleaned.keys())
-    for code in station_list:
-        xyz = cleaned[code]
-        n, n_comp = xyz.shape
-        if n < 3:
-            continue
-        mad_vec = mad_map[code]
-        lat1, lon1 = station_coords[code]
-        dists = sorted(
-            (haversine_km(lat1, lon1, station_coords[other][0], station_coords[other][1]), other)
-            for other in station_list
-            if other != code
-        )
-        neighbors = [other for _, other in dists[:n_neighbors]]
-
-        for t in range(1, n - 1):
-            spiked_comps: list[int] = []
-            for c in range(n_comp):
-                prev_v, cur_v, next_v = xyz[t - 1, c], xyz[t, c], xyz[t + 1, c]
-                if not (math.isfinite(prev_v) and math.isfinite(cur_v) and math.isfinite(next_v)):
-                    continue
-                d_in = cur_v - prev_v
-                d_out = next_v - cur_v
-                if d_in * d_out >= 0.0:
-                    continue
-                mad = float(mad_vec[c])
-                if min(abs(d_in), abs(d_out)) <= max(min_jump_nT, mad_jump_mult * mad):
-                    continue
-                resid = abs(cur_v - 0.5 * (prev_v + next_v))
-                if resid <= max(min_resid_nT, mad_resid_mult * mad):
-                    continue
-                win = xyz[max(0, t - 5) : min(n, t + 6), c]
-                fin_w = win[np.isfinite(win)]
-                if fin_w.size < 5:
-                    continue
-                w_med = float(np.median(fin_w))
-                w_mad_raw = max(float(np.median(np.abs(fin_w - w_med))) * 1.4826, 0.5)
-                z_raw = abs(cur_v - w_med) / w_mad_raw
-
-                # Step-immune 1st-difference local scale protects detection near baseline steps
-                win_d1 = d1_map[code][max(1, t - 5) : min(n, t + 6), c]
-                fin_d1 = win_d1[np.isfinite(win_d1)]
-                if fin_d1.size >= 5:
-                    d1_med = float(np.median(fin_d1))
-                    w_mad_d1 = max(float(np.median(np.abs(fin_d1 - d1_med))) * 1.4826, 0.5)
-                    z_d1 = resid / w_mad_d1
-                else:
-                    z_d1 = 0.0
-
-                if z_raw > hampel_z_thresh or z_d1 > hampel_z_thresh:
-                    spiked_comps.append(c)
-
-            if not spiked_comps:
-                continue
-
-            confirmed_geophysical = False
-            lo_t = max(0, t - 2)
-            hi_t = min(n, t + 3)
-            for nb in neighbors:
-                nb_slice = np.abs(d1_map[nb][lo_t:hi_t, :])
-                if not np.any(np.isfinite(nb_slice)):
-                    continue
-                nb_max_jump = float(np.nanmax(nb_slice))
-                nb_max_z = float(np.nanmax(nb_slice / mad_map[nb][None, :]))
-                if nb_max_jump > neighbor_confirm_nT and nb_max_z > neighbor_confirm_z:
-                    confirmed_geophysical = True
-                    break
-
-            if not confirmed_geophysical:
-                # Joint 3-component vector cleaning at confirmed instrumental spike timestamp
-                for c in range(n_comp):
-                    prev_v, next_v = xyz[t - 1, c], xyz[t + 1, c]
-                    if math.isfinite(prev_v) and math.isfinite(next_v):
-                        cleaned[code][t, c] = 0.5 * (prev_v + next_v)
-                flags[code][t] = True
-
-    return cleaned, flags
+    return _despike_station_network(
+        station_xyz,
+        station_coords,
+        min_jump_nT=min_jump_nT,
+        min_resid_nT=min_resid_nT,
+        mad_jump_mult=mad_jump_mult,
+        mad_resid_mult=mad_resid_mult,
+        hampel_z_thresh=hampel_z_thresh,
+        neighbor_confirm_nT=neighbor_confirm_nT,
+        neighbor_confirm_z=neighbor_confirm_z,
+        n_neighbors=n_neighbors,
+    )
 
 
 class CalculationCancelledError(RuntimeError):

@@ -13,6 +13,7 @@ from .config import (
     SWIPS_DEFAULT_ALLOWED_FLAGS,
     SWIPS_FLAGS_WARNING,
     SWIPS_PHYSICAL_LIMITS,
+    EpisodeSpec,
 )
 
 _SWIPS_VALUE_COLS = (
@@ -27,31 +28,81 @@ _SWIPS_VALUE_COLS = (
     "pdyn_nPa",
 )
 
+_MAG_VALUE_COLS = (
+    "bx_gse_nT",
+    "by_gse_nT",
+    "bz_gse_nT",
+    "bx_gsm_nT",
+    "by_gsm_nT",
+    "bz_gsm_nT",
+)
 
-def build_episode_minute_grid() -> pd.DataFrame:
-    """Return the canonical 14,400-minute UTC grid across all 4 storm episodes."""
+
+def build_episode_minute_grid(
+    episodes: Sequence[EpisodeSpec] = EPISODES,
+) -> pd.DataFrame:
+    """Return the canonical 1-min UTC grid across the supplied storm episodes."""
+    if not episodes:
+        return pd.DataFrame(
+            {
+                "timestamp_utc": pd.DatetimeIndex([], tz="UTC"),
+                "episode_id": pd.Series([], dtype="string"),
+            }
+        )
     frames = []
-    for ep in EPISODES:
+    for ep in episodes:
         ts = pd.date_range(ep.start_utc, ep.end_utc, freq="1min", tz="UTC")
         frames.append(pd.DataFrame({"timestamp_utc": ts, "episode_id": ep.episode_id}))
     return pd.concat(frames, ignore_index=True)
 
 
 def parse_solar1_mag_csvs(
-    raw_root: Path,
+    raw_root: Path | None = None,
+    *,
+    csv_paths: Sequence[Path] | None = None,
+    episodes: Sequence[EpisodeSpec] = EPISODES,
+    target_timestamps: pd.DatetimeIndex | None = None,
+    episode_id: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, dict[str, object]]]:
-    """Read all SOLAR-1 MAG 1-min CSVs and reindex onto the full UTC episode grid."""
-    mag_dir = raw_root / "Solar Wind Data" / "SolarWind_Oct2026" / "SOLAR-1_IMF_MAG_1min_CSV"
-    csv_files = sorted(mag_dir.glob("solar1_imf_1min_*.csv"))
-    if not csv_files:
-        raise FileNotFoundError(f"No SOLAR-1 MAG CSV files found in {mag_dir}")
+    """Read SOLAR-1 MAG 1-min CSVs and reindex onto the UTC episode grid."""
+    if csv_paths is None:
+        if raw_root is None:
+            raise ValueError("Either raw_root or csv_paths must be provided.")
+        mag_dir = raw_root / "Solar Wind Data" / "SolarWind_Oct2026" / "SOLAR-1_IMF_MAG_1min_CSV"
+        resolved_paths = sorted(mag_dir.glob("solar1_imf_1min_*.csv"))
+        if not resolved_paths:
+            raise FileNotFoundError(f"No SOLAR-1 MAG CSV files found in {mag_dir}")
+    else:
+        resolved_paths = sorted(Path(p) for p in csv_paths)
+
+    if target_timestamps is not None:
+        ts_idx = pd.DatetimeIndex(target_timestamps).tz_convert("UTC")
+        grid = pd.DataFrame(
+            {
+                "timestamp_utc": ts_idx,
+                "episode_id": pd.Series(
+                    episode_id if episode_id is not None else pd.NA,
+                    index=range(len(ts_idx)),
+                    dtype="string",
+                ),
+            }
+        )
+    else:
+        grid = build_episode_minute_grid(episodes)
+
+    if not resolved_paths:
+        empty = grid.copy()
+        for col in (*_MAG_VALUE_COLS, "b_mag_gsm_nT"):
+            empty[col] = np.nan
+        return empty, {}
 
     file_stats: dict[str, dict[str, object]] = {}
     parts: list[pd.DataFrame] = []
-    for path in csv_files:
+    for path in resolved_paths:
         df = pd.read_csv(path)
-        df["timestamp_utc"] = pd.to_datetime(df["time_utc"], utc=True)
-        rel = path.relative_to(raw_root).as_posix()
+        ts_col = "time_utc" if "time_utc" in df.columns else "timestamp_utc"
+        df["timestamp_utc"] = pd.to_datetime(df[ts_col], utc=True)
+        rel = path.relative_to(raw_root).as_posix() if raw_root is not None else path.name
         valid_rows = df[["bx_gsm_nT", "by_gsm_nT", "bz_gsm_nT"]].notna().all(axis=1).sum()
         file_stats[rel] = {
             "row_count": int(len(df)),
@@ -62,12 +113,15 @@ def parse_solar1_mag_csvs(
     raw_mag = pd.concat(parts, ignore_index=True).sort_values("timestamp_utc")
     raw_mag = raw_mag.drop_duplicates(subset=["timestamp_utc"], keep="first")
 
-    grid = build_episode_minute_grid()
+    drop_cols = [c for c in ("time_utc", "episode_id") if c in raw_mag.columns]
     merged = grid.merge(
-        raw_mag.drop(columns=["time_utc"]),
+        raw_mag.drop(columns=drop_cols),
         on="timestamp_utc",
         how="left",
     )
+    for col in _MAG_VALUE_COLS:
+        if col not in merged.columns:
+            merged[col] = np.nan
     merged["b_mag_gsm_nT"] = np.sqrt(
         merged["bx_gsm_nT"] ** 2 + merged["by_gsm_nT"] ** 2 + merged["bz_gsm_nT"] ** 2
     )
@@ -75,21 +129,39 @@ def parse_solar1_mag_csvs(
 
 
 def parse_solar1_swips_csvs(
-    raw_root: Path,
+    raw_root: Path | None = None,
+    *,
+    csv_paths: Sequence[Path] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, dict[str, object]]]:
-    """Read all SOLAR-1 SWiPS plasma CSVs, sort strictly by UTC, and convert Pa -> nPa."""
-    swips_dir = raw_root / "Solar Wind Data" / "SolarWind_Oct2026" / "SOLAR-1_plasma_SWiPS_1min_CSV"
-    csv_files = sorted(swips_dir.glob("solar1_swips_proton_1min_*.csv"))
-    if not csv_files:
-        raise FileNotFoundError(f"No SOLAR-1 SWiPS CSV files found in {swips_dir}")
+    """Read SOLAR-1 SWiPS plasma CSVs, sort strictly by UTC, and convert Pa -> nPa."""
+    if csv_paths is None:
+        if raw_root is None:
+            raise ValueError("Either raw_root or csv_paths must be provided.")
+        swips_dir = raw_root / "Solar Wind Data" / "SolarWind_Oct2026" / "SOLAR-1_plasma_SWiPS_1min_CSV"
+        resolved_paths = sorted(swips_dir.glob("solar1_swips_proton_1min_*.csv"))
+        if not resolved_paths:
+            raise FileNotFoundError(f"No SOLAR-1 SWiPS CSV files found in {swips_dir}")
+    else:
+        resolved_paths = sorted(Path(p) for p in csv_paths)
+
+    if not resolved_paths:
+        empty = pd.DataFrame(
+            {
+                "timestamp_utc": pd.DatetimeIndex([], tz="UTC"),
+                **{col: pd.Series([], dtype=np.float64) for col in _SWIPS_VALUE_COLS},
+                "flags": pd.Series([], dtype=np.int64),
+            }
+        )
+        return empty, {}
 
     file_stats: dict[str, dict[str, object]] = {}
     parts: list[pd.DataFrame] = []
-    for path in csv_files:
+    for path in resolved_paths:
         df = pd.read_csv(path)
-        df["timestamp_utc"] = pd.to_datetime(df["time_utc"], utc=True)
-        rel = path.relative_to(raw_root).as_posix()
-        valid_cnt = int((df["flags"] == 0).sum())
+        ts_col = "time_utc" if "time_utc" in df.columns else "timestamp_utc"
+        df["timestamp_utc"] = pd.to_datetime(df[ts_col], utc=True)
+        rel = path.relative_to(raw_root).as_posix() if raw_root is not None else path.name
+        valid_cnt = int((df["flags"] == 0).sum()) if "flags" in df.columns else 0
         file_stats[rel] = {
             "row_count": int(len(df)),
             "valid_pct": round(100.0 * valid_cnt / max(len(df), 1), 4),
@@ -99,8 +171,10 @@ def parse_solar1_swips_csvs(
     combined = pd.concat(parts, ignore_index=True)
     # Sort strictly ascending to fix backward timestamp jumps (e.g. -27.962 s on flags=11)
     combined = combined.sort_values("timestamp_utc", kind="mergesort").reset_index(drop=True)
-    combined = combined.rename(columns={"proton_n_cm-3": "proton_n_cm3"})
-    combined["pdyn_nPa"] = combined["proton_dyn_pressure_Pa"].astype(np.float64) * 1e9
+    if "proton_n_cm-3" in combined.columns:
+        combined = combined.rename(columns={"proton_n_cm-3": "proton_n_cm3"})
+    if "pdyn_nPa" not in combined.columns and "proton_dyn_pressure_Pa" in combined.columns:
+        combined["pdyn_nPa"] = combined["proton_dyn_pressure_Pa"].astype(np.float64) * 1e9
     return combined, file_stats
 
 

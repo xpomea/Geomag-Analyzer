@@ -9,6 +9,94 @@ import pandas as pd
 
 from .config import EPISODES, OULU_STATION_META, date_to_episode_id
 
+_OULU_COLUMN_ALIASES = {
+    "Timestamp": "timestamp_utc",
+    "time_utc": "timestamp_utc",
+    "Time": "timestamp_utc",
+    "FractionalDate": "fractional_date",
+    "UncorrectedCountRate[cts/min]": "uncorrected_cpm",
+    "CorrectedCountRate[cts/min]": "corrected_cpm",
+    "Pressure[mbar]": "pressure_mbar",
+}
+
+_OULU_NUMERIC_COLS = (
+    "fractional_date",
+    "uncorrected_cpm",
+    "corrected_cpm",
+    "pressure_mbar",
+    "delta_n_pct",
+)
+
+_OULU_CANONICAL_COLS = [
+    "timestamp_utc",
+    "episode_id",
+    "fractional_date",
+    "uncorrected_cpm",
+    "corrected_cpm",
+    "pressure_mbar",
+    "delta_n_pct",
+]
+
+
+def parse_oulu_csv(path: Path) -> pd.DataFrame:
+    """Parse OULU Neutron Monitor CSV (both native SGO headers and normalized columns)."""
+    df = pd.read_csv(path, comment="#")
+    if len(df.columns) == 1:
+        df = pd.read_csv(path, sep=";", comment="#")
+    df = df.rename(columns={k: v for k, v in _OULU_COLUMN_ALIASES.items() if k in df.columns})
+    if "timestamp_utc" not in df.columns:
+        raise ValueError(f"Missing Timestamp/timestamp_utc column in OULU file {path.name}")
+
+    df = df.copy()
+    df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True)
+    for col in _OULU_NUMERIC_COLS:
+        if col in df.columns and not pd.api.types.is_numeric_dtype(df[col]):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.sort_values("timestamp_utc").drop_duplicates(subset=["timestamp_utc"], keep="first")
+    return df.reset_index(drop=True)
+
+
+def normalize_oulu_for_episode(
+    df: pd.DataFrame,
+    ep_timestamps: pd.DatetimeIndex,
+    *,
+    episode_id: str,
+    quiet_window_minutes: int = 360,
+) -> tuple[pd.DataFrame, float | None]:
+    """Align OULU counts onto an episode UTC grid and compute quiet baseline delta_n_pct."""
+    target_idx = pd.DatetimeIndex(ep_timestamps).tz_convert("UTC")
+    grid = pd.DataFrame({"timestamp_utc": target_idx})
+    if df.empty:
+        merged = grid.copy()
+    else:
+        work = df.copy()
+        work["timestamp_utc"] = pd.to_datetime(work["timestamp_utc"], utc=True)
+        work = work.sort_values("timestamp_utc").drop_duplicates(
+            subset=["timestamp_utc"], keep="first"
+        )
+        merged = grid.merge(work, on="timestamp_utc", how="left")
+
+    for col in _OULU_NUMERIC_COLS:
+        if col not in merged.columns:
+            merged[col] = np.nan
+        else:
+            merged[col] = pd.to_numeric(merged[col], errors="coerce").astype(np.float64)
+
+    corr = merged["corrected_cpm"].to_numpy(dtype=np.float64)
+    fin_corr = np.isfinite(corr)
+    baseline_cpm: float | None = None
+    if bool(np.any(fin_corr)):
+        quiet_slice = corr[: max(1, int(quiet_window_minutes))]
+        quiet_fin = quiet_slice[np.isfinite(quiet_slice)]
+        ref_vals = quiet_fin if quiet_fin.size > 0 else corr[fin_corr]
+        n0 = float(np.median(ref_vals))
+        if np.isfinite(n0) and n0 > 0.0:
+            baseline_cpm = round(n0, 4)
+            merged["delta_n_pct"] = 100.0 * (corr - n0) / n0
+
+    merged["episode_id"] = pd.Series(episode_id, index=merged.index, dtype="string")
+    return merged[_OULU_CANONICAL_COLS], baseline_cpm
+
 
 def process_oulu(
     raw_root: Path,
@@ -26,17 +114,7 @@ def process_oulu(
     file_stats: dict[str, dict[str, object]] = {}
 
     for path in csv_files:
-        df = pd.read_csv(path)
-        df = df.rename(
-            columns={
-                "Timestamp": "timestamp_utc",
-                "FractionalDate": "fractional_date",
-                "UncorrectedCountRate[cts/min]": "uncorrected_cpm",
-                "CorrectedCountRate[cts/min]": "corrected_cpm",
-                "Pressure[mbar]": "pressure_mbar",
-            }
-        )
-        df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True)
+        df = parse_oulu_csv(path)
         df["episode_id"] = df["timestamp_utc"].dt.strftime("%Y-%m-%d").map(date_to_episode_id)
         if df["episode_id"].isna().any():
             raise ValueError(f"Unmapped timestamp dates in OULU file {path.name}")

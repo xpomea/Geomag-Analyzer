@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -10,9 +11,15 @@ import pandas as pd
 from .config import OMNI_HRO_COLUMNS, OMNI_LINE_WIDTH, date_to_episode_id
 
 
-def parse_omni_hro_file(path: Path) -> pd.DataFrame:
+def parse_omni_hro_file(
+    path: Path,
+    *,
+    date_to_episode_fn: Callable[[str], str | None] | None = date_to_episode_id,
+) -> pd.DataFrame:
     """Parse fixed-width 299-char OMNI HRO ASCII lines with strictly per-column fill masking."""
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
     if not lines:
         raise ValueError(f"Empty OMNI file: {path}")
 
@@ -58,9 +65,57 @@ def parse_omni_hro_file(path: Path) -> pd.DataFrame:
         + pd.to_timedelta(df["minute"], unit="m")
     )
     df.insert(0, "timestamp_utc", timestamps)
-    episode_ids = timestamps.dt.strftime("%Y-%m-%d").map(date_to_episode_id)
-    df.insert(1, "episode_id", episode_ids.astype("string"))
+    if date_to_episode_fn is None:
+        episode_ids = pd.Series(pd.NA, index=df.index, dtype="string")
+    else:
+        episode_ids = timestamps.dt.strftime("%Y-%m-%d").map(date_to_episode_fn).astype("string")
+    df.insert(1, "episode_id", episode_ids)
     df.insert(2, "time_frame", pd.Series("BSN", index=df.index, dtype="string"))
+    return df
+
+
+def parse_omni_any(
+    path: Path,
+    *,
+    date_to_episode_fn: Callable[[str], str | None] | None = None,
+) -> pd.DataFrame:
+    """Parse OMNI 1-min data from HRO ASCII (.asc/.txt/.dat), Parquet (.parquet), or CSV (.csv)."""
+    ext = path.suffix.lower()
+    if ext in (".asc", ".txt", ".dat"):
+        return parse_omni_hro_file(path, date_to_episode_fn=date_to_episode_fn)
+    if ext == ".parquet":
+        df = pd.read_parquet(path)
+    elif ext == ".csv":
+        df = pd.read_csv(path)
+    else:
+        raise ValueError(f"Unsupported OMNI file extension {path.suffix!r} for {path.name}")
+
+    df = df.copy()
+    if "timestamp_utc" not in df.columns:
+        for alias in ("time_utc", "Timestamp", "datetime_utc"):
+            if alias in df.columns:
+                df = df.rename(columns={alias: "timestamp_utc"})
+                break
+    if "timestamp_utc" not in df.columns:
+        raise ValueError(f"Missing timestamp_utc column in OMNI file {path.name}")
+
+    df["timestamp_utc"] = pd.to_datetime(df["timestamp_utc"], utc=True)
+    df = df.sort_values("timestamp_utc").drop_duplicates(subset=["timestamp_utc"], keep="first")
+    df = df.reset_index(drop=True)
+
+    if "time_frame" not in df.columns:
+        df["time_frame"] = pd.Series("BSN", index=df.index, dtype="string")
+    else:
+        df["time_frame"] = df["time_frame"].astype("string")
+
+    if date_to_episode_fn is not None:
+        df["episode_id"] = (
+            df["timestamp_utc"].dt.strftime("%Y-%m-%d").map(date_to_episode_fn).astype("string")
+        )
+    elif "episode_id" not in df.columns:
+        df["episode_id"] = pd.Series(pd.NA, index=df.index, dtype="string")
+    else:
+        df["episode_id"] = df["episode_id"].astype("string")
     return df
 
 

@@ -8,6 +8,61 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RAW_DIR = REPO_ROOT / "GeoMag_Storms_Dataset_Oct-2026"
 DEFAULT_PROCESSED_DIR = REPO_ROOT / "data" / "processed"
+DEFAULT_CUSTOM_EPISODES_DIR = REPO_ROOT / "data" / "custom_episodes"
+
+QUALITY_PRIORITY: dict[str, int] = {"d": 4, "q": 3, "p": 2, "v": 1}
+
+KNOWN_STATION_REGIONS: dict[str, str] = {
+    "ABK": "Europe",
+    "BDV": "Europe",
+    "BEL": "Europe",
+    "BFO": "Europe",
+    "BLC": "Canada",
+    "BRD": "Canada",
+    "CBB": "Canada",
+    "CLF": "Europe",
+    "DOU": "Europe",
+    "DUR": "Europe",
+    "EBR": "Europe",
+    "ESK": "Europe",
+    "FCC": "Canada",
+    "FUR": "Europe",
+    "GCK": "Europe",
+    "GUI": "Europe",
+    "HAD": "Europe",
+    "HLP": "Europe",
+    "HRB": "Europe",
+    "HRN": "Europe",
+    "IQA": "Canada",
+    "IZN": "Europe",
+    "KIR": "Europe",
+    "LER": "Europe",
+    "LON": "Europe",
+    "LVV": "Europe",
+    "LYC": "Europe",
+    "MAB": "Europe",
+    "MEA": "Canada",
+    "NCK": "Europe",
+    "NGK": "Europe",
+    "NUR": "Europe",
+    "OTT": "Canada",
+    "PAG": "Europe",
+    "PEG": "Europe",
+    "RES": "Canada",
+    "SBL": "Canada",
+    "SFS": "Europe",
+    "SOD": "Europe",
+    "SPT": "Europe",
+    "STJ": "Canada",
+    "SUA": "Europe",
+    "THY": "Europe",
+    "UPS": "Europe",
+    "VAL": "Europe",
+    "VIC": "Canada",
+    "WIC": "Europe",
+    "WNG": "Europe",
+    "YKC": "Canada",
+}
 
 BASELINE_NORM_THRESHOLD_NT = 10000.0
 INTERMAGNET_FILL_VALUES = (99999.0, 88888.0)
@@ -102,6 +157,7 @@ _DATE_TO_EPISODE: dict[str, str] = {
     d: ep.episode_id for ep in EPISODES for d in ep.dates
 }
 _EPISODE_BY_ID: dict[str, EpisodeSpec] = {ep.episode_id: ep for ep in EPISODES}
+OCT2026_EPISODES = EPISODES
 
 
 def date_to_episode_id(date_str: str) -> str | None:

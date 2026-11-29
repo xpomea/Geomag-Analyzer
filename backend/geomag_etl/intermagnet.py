@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -19,13 +22,22 @@ from geomag_core.conventions import (
     max_invalid_run,
 )
 
-from .config import BASELINE_NORM_THRESHOLD_NT, EPISODES, INTERMAGNET_FILL_VALUES
+from .config import (
+    BASELINE_NORM_THRESHOLD_NT,
+    EPISODES,
+    INTERMAGNET_FILL_VALUES,
+    KNOWN_STATION_REGIONS,
+    QUALITY_PRIORITY,
+)
 
 __all__ = [
     "IagaDayRecord",
+    "_canonical_coords",
     "align_day_record_to_episode",
+    "deduplicate_iaga_records",
     "despike_episode_stations",
     "haversine_km",
+    "infer_station_region",
     "interpolate_short_gaps",
     "max_invalid_run",
     "normalize_lon_180",
@@ -39,6 +51,101 @@ _DATA_TYPE_TO_QUALITY = {
     "provisional": "p",
     "definitive": "d",
 }
+
+_IAGA_FILENAME_RE = re.compile(r"^([a-z0-9]{3})(\d{8})([dqpv])min\.min$", re.IGNORECASE)
+
+
+def _resolve_quality_code(dtype_raw: str, filename: str) -> str:
+    raw = dtype_raw.strip().lower()
+    if raw in _DATA_TYPE_TO_QUALITY:
+        return _DATA_TYPE_TO_QUALITY[raw]
+    if raw in QUALITY_PRIORITY:
+        return raw
+    if raw.startswith("quasi"):
+        return "q"
+    if raw.startswith("definit"):
+        return "d"
+    if raw.startswith("provis"):
+        return "p"
+    if raw.startswith("variat"):
+        return "v"
+    match = _IAGA_FILENAME_RE.match(filename)
+    if match:
+        return match.group(3).lower()
+    return "v"
+
+
+def infer_station_region(
+    lat_deg: float,
+    lon_deg: float,
+    *,
+    iaga_code: str | None = None,
+    parent_hint: str | None = None,
+    known_station_regions: Mapping[str, str] | None = None,
+) -> str:
+    """Infer station region ('Europe', 'Canada', or 'Other') robustly without brittle path assumptions."""
+    if iaga_code is not None:
+        lookup = KNOWN_STATION_REGIONS if known_station_regions is None else known_station_regions
+        code_upper = iaga_code.strip().upper()
+        if code_upper in lookup:
+            return str(lookup[code_upper])
+
+    if parent_hint is not None:
+        hint = parent_hint.strip()
+        if hint in ("Europe", "Canada"):
+            return hint
+
+    lon = normalize_lon_180(lon_deg)
+    lat = float(lat_deg)
+    if lon < -30.0 and lat >= 35.0:
+        return "Canada"
+    if -30.0 <= lon <= 60.0 and lat >= 25.0:
+        return "Europe"
+    return "Other"
+
+
+def deduplicate_iaga_records(
+    records: Sequence[tuple[Path, IagaDayRecord]],
+) -> tuple[dict[tuple[str, str], tuple[Path, IagaDayRecord]], list[dict[str, Any]]]:
+    """Deduplicate (station, date) records by quality d > q > p > v, then valid count, then path."""
+    grouped: dict[tuple[str, str], list[tuple[Path, IagaDayRecord]]] = {}
+    for path, rec in records:
+        file_date = rec.timestamps_utc[0].strftime("%Y-%m-%d")
+        grouped.setdefault((rec.iaga_code, file_date), []).append((path, rec))
+
+    selected: dict[tuple[str, str], tuple[Path, IagaDayRecord]] = {}
+    resolved_log: list[dict[str, Any]] = []
+    for key in sorted(grouped.keys()):
+        candidates = grouped[key]
+        winner = min(
+            candidates,
+            key=lambda item: (
+                -QUALITY_PRIORITY.get(item[1].quality_code.lower(), 0),
+                -int(np.sum(item[1].is_valid_xyz)),
+                str(item[0]),
+            ),
+        )
+        selected[key] = winner
+        if len(candidates) > 1:
+            win_path, win_rec = winner
+            resolved_log.append(
+                {
+                    "station_iaga": key[0],
+                    "file_date": key[1],
+                    "selected_file": win_path.name,
+                    "selected_quality": win_rec.quality_code,
+                    "selected_valid_count": int(np.sum(win_rec.is_valid_xyz)),
+                    "candidates": [
+                        {
+                            "file": cand_path.name,
+                            "quality": cand_rec.quality_code,
+                            "valid_count": int(np.sum(cand_rec.is_valid_xyz)),
+                        }
+                        for cand_path, cand_rec in candidates
+                    ],
+                }
+            )
+    return selected, resolved_log
 
 
 @dataclass
@@ -170,9 +277,7 @@ def parse_iaga2002_file(path: Path) -> IagaDayRecord:
     elev_m = float(elev_str) if elev_str else 0.0
 
     dtype_raw = meta.get("Data Type", "").strip().lower()
-    quality_code = _DATA_TYPE_TO_QUALITY.get(dtype_raw)
-    if quality_code is None:
-        quality_code = path.name[-8].lower()
+    quality_code = _resolve_quality_code(dtype_raw, path.name)
 
     return IagaDayRecord(
         iaga_code=iaga_code,
@@ -215,16 +320,23 @@ def process_intermagnet(
     if not min_files:
         raise FileNotFoundError(f"No .min files found under {intermagnet_root}")
 
+    parsed_pairs = [(path, parse_iaga2002_file(path)) for path in min_files]
+    selected_map, _ = deduplicate_iaga_records(parsed_pairs)
+
     parsed_by_station_date: dict[tuple[str, str], IagaDayRecord] = {}
     station_coord_history: dict[str, list[tuple[str, float, float]]] = {}
     station_meta_raw: dict[str, dict[str, object]] = {}
     station_valid_chunks: dict[str, list[np.ndarray]] = {}
     file_stats: dict[str, dict[str, object]] = {}
 
-    for path in min_files:
-        rec = parse_iaga2002_file(path)
+    for path, rec in sorted(selected_map.values(), key=lambda pair: str(pair[0])):
         file_date = rec.timestamps_utc[0].strftime("%Y-%m-%d")
-        region = path.parent.parent.name
+        region = infer_station_region(
+            rec.lat_deg,
+            rec.lon_deg,
+            iaga_code=rec.iaga_code,
+            parent_hint=path.parent.parent.name,
+        )
         parsed_by_station_date[(rec.iaga_code, file_date)] = rec
         station_coord_history.setdefault(rec.iaga_code, []).append(
             (file_date, rec.lat_deg, rec.lon_deg)
