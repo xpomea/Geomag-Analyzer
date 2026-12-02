@@ -1,1 +1,213 @@
 \chapter{Mathematical Foundations of Applied Methods}
+\label{ch:math}
+
+\section{scaling}
+\label{sec:scaling}
+
+\subsubsection{$z$-score}
+
+$z$-score noralization rescales observations to make their mean equal $0$ and standard deviation equal $1$.
+
+\begin{equation}
+x_{t}^{(z)} = \frac{\Delta B_{t} - \mu_B}{\sigma_B},
+\label{eq:zscore}
+\end{equation}
+where $\mu_B$ and $\sigma_B > 0$ are the mean and standard deviation of a time series.
+
+\subsubsection{Global Inverse Hyperbolic Sine}
+$\operatorname{asinh}$ scaling and its inverse use a scale that is common between all stations:
+\begin{equation}
+x_{t} = \operatorname{asinh}\left(\frac{\Delta B_{t}}{\sigma_{0}}\right),
+\qquad
+\Delta{B}_{t} = \sigma_{0}\sinh(x_{t}).
+\label{eq:asinh}
+\end{equation}
+This scaling compresses large peaks logarithmically, and it does not depend on concrete station, hence it allows zero-shot prediction at unseen coordinates.
+
+\subsection{Distances}
+\label{sec:coordinates}
+
+There are two ways to measure distance on the Earth's sphere: geographic great-circle (Haversine) distance $d_{\text{gc}}$ or an anisotropic geomagnetic distance $d_{\text{mag}}$. Their formulas in spheric coordinates:
+\begin{align}
+d_{\text{gc}}(i,j) &= 2 R_E \arcsin\sqrt{\sin^2\frac{\phi_i - \phi_j}{2} + \cos\phi_i\cos\phi_j\sin^2\frac{\lambda_i - \lambda_j}{2}},
+\label{eq:dgc} \\
+d_{\text{mag}}(i,j) &= \sqrt{(\phi_{m,i} - \phi_{m,j})^2 + \Bigl(\cos\overline{\phi}_{m,ij}\,\Delta\lambda_{m,ij}\Bigr)^2}.
+\label{eq:dmag}
+\end{align}
+Here $\overline{\phi}_{m,ij} = (\phi_{m,i} + \phi_{m,j})/2$ denotes the wrapped magnetic longitude difference.
+
+% ============================================================================
+\section{Spectral-Polarization Analysis}
+\label{sec:spectral}
+
+\subsection{Welch Spectral Matrix Estimation}
+\label{sec:welch-mt}
+
+Welch's method~\cite{welch1967} is used to estimate a spectral matrix over some frequency band. It divides an analysis window into overlapping segments, detrends each segment, weightes it by a Hann taper $w_n = \frac{1}{2}(1 - \cos(2\pi n / L))$ and Fourier-transformes it. Then, after averaging over segments and band bins we get
+\begin{equation}
+\hat{\mathbf{S}} = \frac{2\Delta t}{K N_{\mathcal{B}} \sum_{n=0}^{L-1} w_n^2}
+\sum_{q=1}^{K} \sum_{k \in \mathcal{B}} \mathbf{F}_q(f_k)\,\mathbf{F}_q^*(f_k),
+\label{eq:welch}
+\end{equation}
+where $(\cdot)^*$ denotes conjugate transpose.
+The diagonal entries measure component power density and off-diagonal entries measure phase couplings.
+
+There is a modification of this method --- Thomson's multitaper method~\cite{thomson1982} --- that minimizes leakage of a single window by replacing shifted segments with mutually orthogonal DPSS tapers.
+
+\subsection{Stokes Parameters, 3D Polarization, and Thresholds}
+\label{sec:stokes-3d}
+
+A raw spectral matrix $\hat{\mathbf{S}}$ is not very useful for immediate analysis as it is heavily dependent on the orientation of the sensor. Because of this we have to construct rotation-invariant characteristics to proceed with analysis.
+First, the $2 \times 2$ matrix $\hat{\mathbf{S}}$ is expanded in Pauli matrix basis, to get Stoke's parameters --- coefficients of the expansion:
+\begin{equation}
+I = S_{xx} + S_{yy}, \quad
+Q = S_{xx} - S_{yy}, \quad
+U = 2\operatorname{Re}S_{xy}, \quad
+V = 2\operatorname{Im}S_{xy}.
+\label{eq:stokes-params}
+\end{equation}
+Here $I$ is total horizontal power, $(Q, U)$ is linear orientation, and $V$ is circular handedness.
+
+Then we compute another pack of parameters:
+\begin{equation}
+\begin{aligned}
+A &= \sqrt{Q^2 + U^2}, &
+R &= \sqrt{Q^2 + U^2 + V^2}, \\
+p &= \frac{R}{I}, &
+\gamma^2 &= \frac{|S_{xy}|^2}{S_{xx} S_{yy}}, &
+\psi &= \frac{1}{2}\operatorname{atan2}(U, Q), \\
+\chi &= \frac{1}{2}\arcsin\left(\frac{V}{R}\right), &
+\varepsilon &= \tan\chi = \frac{V}{R + A},
+\end{aligned}
+\label{eq:stokes-inv}
+\end{equation},
+where $A$ is linear polarized intensity, $R$ --- total polarized intensity, $p$ --- degree of polarization, $\gamma^2$ --- horizontal coherence, $\psi$ --- azimuth, $\chi$ --- ellipticity angle, $\varepsilon$ --- signed axis ratio.
+
+For the full $3\times 3$ matrix, we get Samson's 3D degree of polarization~\cite{samson1973}, Means' axial wave-normal vector~\cite{means1972}, noise-subtracted axis ratio and inclination from vertical:
+\begin{equation}
+\begin{aligned}
+P_{3\text{D}} &= \sqrt{\frac{3\operatorname{tr}(\mathbf{S}^2) - (\operatorname{tr}\mathbf{S})^2}{2(\operatorname{tr}\mathbf{S})^2}},
+\qquad
+\frac{b}{a} = \sqrt{\frac{\lambda_2 - \lambda_3}{\lambda_1 - \lambda_3}}, \\
+\mathbf{n}_v &= \bigl(\operatorname{Im}S_{yz},\; -\operatorname{Im}S_{xz},\; \operatorname{Im}S_{xy}\bigr)^\top,
+\qquad
+\theta = \arccos\left(\frac{|n_{v,z}|}{\|\mathbf{n}_v\|_2}\right),
+\end{aligned}
+\label{eq:samson-means}
+\end{equation}
+where $\lambda_1 \ge \lambda_2 \ge \lambda_3 \ge 0$ are the ordered eigenvalues of $\operatorname{Re}\mathbf{S}$.
+
+To test against unpolarized Gaussian noise at significance level $\alpha$~\cite{goodman1963,samson1983}, we use the upper critical thresholds
+\begin{equation}
+p_{\text{crit}} = \sqrt{1 - B_\alpha^{-1}\left(\nu_{\text{eff}} - 1,\, \tfrac{3}{2}\right)},
+\label{eq:thresholds}
+\end{equation}
+where $B_\alpha^{-1}(a, b)$ is the $\alpha$-quantile of $\operatorname{Beta}(a, b)$.
+
+\subsection{Welch Cross-Spectrum}
+\label{sec:cross-spec}
+
+
+
+\section{Wavelet and Cross-Wavelet Analysis}
+\label{sec:wavelet}
+
+\subsection{Continuous Morlet Wavelet}
+\label{sec:cwt}
+
+\subsection{Cross-Wavelet Coherence}
+\label{sec:xwt-wtc}
+
+
+
+\section{Statistical Baseline Models}
+\label{sec:baselines}
+
+\subsection{EM-PCA}
+\label{sec:empca}
+
+\subsection{Ridge}
+\label{sec:ridge-schur}
+
+\subsection{IDW and Ordinary Kriging}
+\label{sec:geostats}
+
+
+
+\section{Deep Learning Architectures}
+\label{sec:dl}
+
+With deep learning we aim to accomplish two tasks: \emph{global state compression} and \emph{virtual magnetometer} task. The former task is to construct an encoder-decoder system, which compresses data from many magnetomoters to a few numbers and reconstruct compressed data back with decoder. This way we get a couple of indices, that describe geomagnetic events to a meaningful extent. The latter is a task to predict the readings that we would get if a magnetometer was placed at given coordinates. Below are described the building blocks for all DL architectures used in this work.
+
+
+\subsection{Residual MLP}
+\label{sec:mlp}
+
+Residual MLP models take as input vector that contains all observations from a number of observatories and masks that tell, whether a corresponding observatory has valid input: $\mathbf{u}_t = [\mathbf{x}_t, \mathbf{m}_t]$, where $\mathbf{x}_t \in \mathbb{R}^{3N}$ and $\mathbf{m}_t \in \{0,1\}^N$.
+
+The building block of a Resudial MLP acts on the input $h$ the following way:
+\begin{equation}
+\mathbf{h}' = \mathbf{h} + \mathbf{W}_2\,\sigma\!\bigl(\mathbf{W}_1\,{LN}(\mathbf{h}) + \mathbf{b}_1\bigr) + \mathbf{b}_2,
+\label{eq:resmlp}
+\end{equation}
+where ${LN}(\cdot)$ is layer normalization, $\sigma(\cdot)$ is the (GELU) activation function, and $\mathbf{W}_1, \mathbf{W}_2, \mathbf{b}_1, \mathbf{b}_2$ are trainable parameters.
+
+\begin{itemize}
+\item \emph{Global state compression:} an encoder compresses $\mathbf{u}_t \in \mathbb{R}^{4N}$ with a couple of residual blocks into a latent bottleneck vector $\mathbf{z}_t \in \mathbb{R}^k$, and a symmetric decoder restores it back to $\hat{\mathbf{x}}_t \in \mathbb{R}^{3N}$.
+\item \emph{Virtual magnetometer (Residual MLP):} a deeper stack of residual blocks maps $\mathbf{u}_t \in \mathbb{R}^{4N}$ directly to $\hat{\mathbf{x}}_t \in \mathbb{R}^{3N}$ without a bottleneck. But Residual MLPs work with a fixed set of stations and cannot predict observations at a point with arbitrary coordinates.
+\end{itemize}
+
+
+\subsection{Spatial Transformer}
+\label{sec:transformer}
+
+The amount of observatories that transformers work with is not fixed, rather they take an unordered set of tokens as an input. In our case, token is vector of readings from one observatory together with spatial coordinates of this observatory:
+\begin{align}
+\mathbf{u}_{t,i} &= \bigl[\mathbf{x}_{t,i},\; \mathbf{c}_i(t)\bigr] \in \mathbb{R}^9, \\
+\mathbf{c}_i(t) &= \Bigl[\tfrac{\phi_{m,i}}{90},\; \sin\mathrm{MLT}_i(t),\; \cos\mathrm{MLT}_i(t),\; \tfrac{\phi_i}{90},\; \sin\lambda_i,\; \cos\lambda_i\Bigr].
+\label{eq:station-token}
+\end{align}
+
+Standard encoder layer of a transformer~\cite{vaswani2017} first applies self attention to query, key and value matrices:
+\begin{equation}
+\operatorname{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \operatorname{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{d_h}} + \mathbf{M}\right)\mathbf{V},
+\label{eq:attention}
+\end{equation}
+and then applies Residual MLP block.
+
+From this shared encoder, the two tasks are formulated as follows:
+\begin{itemize}
+\item \emph{Global state compression:} a transformer encoder compresses an arbitrary amount of input tokens into a bottleneck vector, after which we add an arbitrary coordinates to that vector and feed into decoding MLP network.
+\item \emph{Virtual magnetometer (Spatial Transformer):} instead of decoding from a bottleneck vector, input coordinate vector acts as a query, that attends to encoded stations in a cross-attention layer. Then a linear layer predicts a target.
+\end{itemize}
+
+
+\subsection{1D-CNN Frontend}
+\label{sec:temporal-cnn}
+
+Models above take as input and process only one time point, thus losing temporal information. Ti fix that we use convolutional layers in front of the encoders. Each convolutional layer computes
+\begin{equation}
+(\mathbf{F} * \mathbf{X})_{c,\tau} = b_c + \sum_{c'=1}^{C_{\text{in}}} \sum_{s=-r}^{r} F_{c,c',s}\, X_{c',\,\tau+s},
+\label{eq:conv1d}
+\end{equation}
+followed by GELU activation and average pooling along time.
+
+Output is then concatenated with the field values at the window center and the station coordinates,
+\begin{equation}
+\mathbf{u}_{t,i}^{\text{temp}} = \bigl[\mathbf{e}_{t,i},\; \mathbf{x}_{t,i},\; \mathbf{c}_i(t)\bigr],
+\label{eq:temp-token}
+\end{equation}
+and fed into the same Spatial Transformer architectures from Section~\ref{sec:transformer}.
+
+
+\subsection{Loss Function}
+\label{sec:losses}
+
+All DL models minimize Masked MSE:
+
+\begin{equation}
+\mathcal{L} = \frac{1}{3|\mathcal{S}|} \sum_{(t,i) \in \mathcal{S}} \bigl\|\hat{\mathbf{x}}_{t,i} - \mathbf{x}_{t,i}\bigr\|_2^2,
+\label{eq:masked-mse}
+\end{equation}
+
+Models are optimized with AdamW~\cite{loshchilov2019}.
