@@ -1,1 +1,76 @@
 \chapter{Data Overview}
+\label{ch:data}
+
+\section{Data Sources and Coverage}
+\label{sec:data-sources}
+
+\subsection{Observatory Network}
+\label{sec:data-network}
+
+The main data of this work consists of measurements of Earth's geomagnetic field components from differens observatories in Europe and Canada. These measurements are produced by INTERMAGNET network of magnetometers, which has 37 stations in Europe and 12 in Canada. The density of stations is not even: stations in Canada are much more sparse, than in Europe. The time step of all measurements is 1 minute.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.95\textwidth]{images/fig_station_network.pdf}
+    \caption{Geographic distribution of the 49 INTERMAGNET stations and the Oulu neutron monitor. Big markers mark three sites used for zero-shot tests (\texttt{LVV}, \texttt{BEL}, \texttt{MEA}).}
+    \label{fig:station-network}
+\end{figure}
+
+Additionaly we consider space weather data from four other sources: solar wind measurements from NASA OMNI (1 minute), $Kp$ from GFZ~Potsdam (3 hour), cosmic ray counts from OULU (1 minute) and L1 solar wind from NOAA~SOLAR-1.
+
+\subsection{Time Coverage and Train--Test Split}
+\label{sec:data-timeline}
+
+While geomagnetic analysis app primarily focuses on four storms that happened in October 2026, we conduct machine learning experiments on a much larger 149-day dataset, that covers both couple of last months and two major G4 geomagnetic storms that occured in November~2025 and January~2026.
+
+Geomagnetic data is strongly autocorrelated, so to prevent the leakage of training data into testing dataset, we have to split it in big, contiguous windows, as shown in the \ref{fig:dataset-timeline}. Additionaly, we remove three stations (\texttt{LVV}, \texttt{BEL}, \texttt{MEA}) from the training dataset, to allow for zero-shot experiments.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/fig_dataset_timeline.pdf}
+    \caption{Timeline of the 149-day machine learning dataset illustrated by the $\mathrm{SYM\text{-}H}$ index. The color of the shading indicates how the data is split into train, validation and test datasets.}
+    \label{fig:dataset-timeline}
+\end{figure}
+
+\section{Preprocessing}
+\label{sec:data-preprocessing}
+
+\subsection{Cleaning the Data}
+\label{sec:data-qc}
+
+Raw observatory data has many problems: some stations record the field in Cartesian coordinates, some --- in polar coordinates; missing values are stored not as gaps, but placeholder numbers, such as \texttt{99999} (or other number of \texttt{9}s, or \text{88888}); some stations do not record imeediately total scalar field, even though all the components are present. Besides these issues with format, sometimes the data is corrupted with spikes, hardware faults which create flatlines in measurements and recalibrations of baseline, that produce a big jump in the signal.
+
+We deal with these corruptions as:
+\begin{itemize}
+    \item gaps up to 3~minutes are linearly interpolated, while longer gaps remain masked;
+    \item if a 1-minute spike is isolated from other nearby stations (to not mix up with real spikes), it gets removed and interpolated;
+    \item different hardware faults that produce long unusable segments are masked out.
+\end{itemize}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.96\textwidth]{images/fig_qc_before_after.pdf}
+    \caption{Automated preprocessing of raw magnetograms: (a)~masked spike and long hardawre fault in $Z$ at Valentia (\texttt{VAL}), and (b)~masked long hardware fault in $X$ at Lviv (\texttt{LVV}).}
+    \label{fig:qc-before-after}
+\end{figure}
+
+Overall, 93.9\% of all geomagnetic data survives the quality control and remains untouched.
+
+\subsection{Baseline}
+\label{sec:baseline}
+
+Before proceeding, we estimate the quiet-night baseling for each station using only training data and remove it.
+
+\subsection{Scaling}
+\label{sec:data-scaling}
+
+Even after the baseline is removed, the data is highly uneven. First, records from auroral stations have a much higher amplitude, that mid-latitude stations. Second, even in the scale of one stations, some storms swing the magnetization so much, that after basic z-scaling other data would become basically flat. To deal with this, we use the global inverse hyperbolic sine scaling, that transforms low values linearly and high values logarithmically.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/fig_scaling_before_after.pdf}
+    \caption{Global $\operatorname{asinh}$ scaling applied to the  9--11~October~2026 storm for an auroral station (\texttt{ABK}) and a mid-latitude station (\texttt{BEL}).}
+    \label{fig:scaling-before-after}
+\end{figure}
+
+
