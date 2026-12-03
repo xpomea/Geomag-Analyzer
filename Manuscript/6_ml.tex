@@ -30,39 +30,161 @@ For the training stage we use mix of the first three and zero-shot.
 \section{Architectures}
 \label{sec:architectures}
 
-Three main archetypes of models that we use are Residual MLP, Spatial Transformer, 1D-CNN + Spatial Transformer.
+Three main archetypes of models that we use are Residual MLP, Spatial Transformer, Spatio-Temporal Transformer.
 
 Residual MLP is the simplest model that stacks a couple of residual blocks together with some linear layers.
 
 Spatial Transformers use transformer encoders with each station's data being a token. In case of global compression task the decoder is a regular MLP. Virtual magnetometer uses Cross-Attention Decoder, for queried station to attend to observed stations.
 
-1D-CNN + Spatial Transformers have the same Spatial Transformer backbone, but we add a Temporal CNN frontend, that encodes some information about temporal dynamics of magnetisation.
+Spatio-Temporal Transformers have the same Spatial Transformer backbone, but we add a Temporal CNN frontend, that encodes some information about temporal dynamics of magnetisation.
 
 Below are shown the full schemes of all six (three archetypes for each problem) models (Figures~\ref{fig:arch-residual-mlp}--\ref{fig:arch-cnn-transformer}).
 
-\begin{figure}[htbp]
+\begin{figure}[H]
     \centering
     \includegraphics[width=\textwidth]{images/fig_arch_residual_mlp.pdf}
     \caption{Residual MLP Architecture.}
     \label{fig:arch-residual-mlp}
 \end{figure}
 
-\begin{figure}[htbp]
+\begin{figure}[H]
     \centering
     \includegraphics[width=\textwidth]{images/fig_arch_spatial_transformer.pdf}
     \caption{Spatial Transformer Architecture.}
     \label{fig:arch-spatial-transformer}
 \end{figure}
 
-\begin{figure}[htbp]
+\begin{figure}[H]
     \centering
     \includegraphics[width=\textwidth]{images/fig_arch_cnn_transformer.pdf}
-    \caption{1D-CNN + Spatial Transformer Architecture.}
+    \caption{Spatio-Temporal Transformer Architecture.}
     \label{fig:arch-cnn-transformer}
 \end{figure}
 
 
 \section{Global Index Compression Results}
+\label{sec:compression-results}
+
+All compression models are evaluated on the 30-day test dataset (Figure~\ref{fig:dataset-timeline}). Neural models are trained across three random seeds for $k=3$ and $k=5$, errors are reported as RMSE in nanoteslas (Table~\ref{tab:results-compression}).
+
+Spatial Transformer AE has the lowest error overall, with both values of latent vector size.
+
+\begin{table}[htbp]
+\centering
+\renewcommand{\arraystretch}{1.18}
+\setlength{\tabcolsep}{4.5pt}
+\caption{Global state compression evaluations on the test segments (RMSE in nT; mean $\pm$ std across three seeds for neural models). Best value in each column is set in bold.}
+\label{tab:results-compression}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcrrrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{$k$} & \textbf{$\mathcal{M}_1$ Gl.} & \textbf{$\mathcal{M}_1$ EU} & \textbf{$\mathcal{M}_1$ Aur.} & \textbf{$\mathcal{M}_2$ Gl.} & \textbf{$\mathcal{M}_2$ $R^2$} & \textbf{Cos.\ Stab.} \\
+\midrule
+EM-PCA & 3 & 62.99 & 19.87 & 113.58 & 63.54 & 0.335 & 0.995 \\
+EM-PCA & 5 & 58.12 & \textbf{18.27} & 105.18 & 58.90 & 0.429 & 0.990 \\
+Residual MLP AE & 3 & $58.74 \pm 1.42$ & $23.80 \pm 0.23$ & $103.46 \pm 2.94$ & $59.54 \pm 1.68$ & $0.415 \pm 0.033$ & $0.998 \pm 0.000$ \\
+Residual MLP AE & 5 & $54.20 \pm 0.70$ & $21.80 \pm 0.67$ & $95.09 \pm 1.53$ & $55.14 \pm 0.71$ & $0.499 \pm 0.013$ & $0.998 \pm 0.000$ \\
+Spatial Transformer AE & 3 & $51.62 \pm 0.78$ & $20.50 \pm 0.36$ & $90.90 \pm 1.51$ & $52.02 \pm 0.97$ & $0.554 \pm 0.016$ & $0.999 \pm 0.000$ \\
+Spatial Transformer AE & 5 & $\mathbf{50.33} \pm 0.70$ & $18.72 \pm 0.52$ & $\mathbf{89.05} \pm 1.33$ & $\mathbf{50.89} \pm 0.50$ & $\mathbf{0.573} \pm 0.009$ & $0.999 \pm 0.000$ \\
+Spatio-Temporal Transformer AE & 3 & $52.50 \pm 0.11$ & $21.14 \pm 0.24$ & $92.44 \pm 0.13$ & $52.57 \pm 0.10$ & $0.542 \pm 0.001$ & $0.998 \pm 0.000$ \\
+Spatio-Temporal Transformer AE & 5 & $51.66 \pm 0.81$ & $19.22 \pm 0.54$ & $91.39 \pm 2.04$ & $51.77 \pm 0.76$ & $0.556 \pm 0.013$ & $\mathbf{0.999} \pm 0.000$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Evaluation with only European stations masked shows that in that region no neural model has an advantage compared to EM-PCA here. So most of the gain comes from the Auroral region. Remarkably, Spatio-Temporal Spatial Transformer model performs worse than just Spatial Transformer, suggesting that temporal character of fluctuations might not play a big role in how the storm is presented across different stations. 
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.8\textwidth]{images/fig_results_comp_waveforms.pdf}
+    \caption{Leave-one-out reconstruction of $\Delta X$ at $k=5$ during the 10--11~October~2026 storm.}
+    \label{fig:results-comp-waveforms}
+\end{figure}
 
 
 \section{Virtual Magnetometer Results}
+\label{sec:vm-results}
+
+\subsection{Known Station Reconstruction}
+\label{sec:vm-known}
+
+Known-station models are evaluated on all 49 observatories (Table~\ref{tab:results-vm}). While IDW and Ordinary Kriging do not perform that good, as expected from statistical baseline, linear Ridge-Schur appears to outperform every single model on all masks, except auroral one, yet the lead is not that close on blackout mask.
+
+\begin{table}[H]
+\centering
+\renewcommand{\arraystretch}{1.18}
+\setlength{\tabcolsep}{4.5pt}
+\caption{Known station virtual magnetometer evaluations on the test segments (RMSE in nT; mean $\pm$ std across three seeds for neural models). Best value in each column is set in bold.}
+\label{tab:results-vm}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{$\mathcal{M}_1$ Gl.} & \textbf{$\mathcal{M}_1$ EU} & \textbf{$\mathcal{M}_1$ Aur.} & \textbf{$\mathcal{M}_2$ Gl.} & \textbf{$\mathcal{M}_2$ $R^2$} & \textbf{$\mathcal{M}_3$ 500\,km} & \textbf{$\mathcal{M}_4$ Aur.} \\
+\midrule
+IDW (magnetic) & 50.59 & 14.91 & 90.44 & 53.31 & 0.532 & 27.59 & 131.07 \\
+Ordinary Kriging & 54.88 & 20.82 & 95.49 & 57.95 & 0.447 & 28.80 & 140.87 \\
+Ridge-Schur & \textbf{33.83} & \textbf{10.16} & \textbf{60.73} & \textbf{36.10} & \textbf{0.785} & \textbf{16.99} & 107.60 \\
+Residual MLP & $40.89 \pm 0.96$ & $12.60 \pm 0.02$ & $73.43 \pm 1.77$ & $43.43 \pm 1.27$ & $0.689 \pm 0.017$ & $17.44 \pm 0.27$ & $108.75 \pm 3.47$ \\
+Spatial Transformer & $42.39 \pm 0.89$ & $14.50 \pm 0.56$ & $75.87 \pm 1.50$ & $43.48 \pm 0.90$ & $0.688 \pm 0.012$ & $18.10 \pm 0.48$ & $109.04 \pm 3.75$ \\
+Spatio-Temporal Transformer & $43.61 \pm 0.32$ & $15.31 \pm 0.23$ & $78.17 \pm 0.50$ & $44.29 \pm 0.40$ & $0.675 \pm 0.005$ & $18.78 \pm 0.32$ & $\mathbf{104.61} \pm 2.67$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+A closer inspection shows that the RMSE lead of Ridge-Schur almost entirely comes from the storm in November 2025, where all the fields experienced huge swings. Over the whole test sample, mean absolute error (MAE) is very close: 16.1~nT for Ridge-Schur versus 16.4~nT for Spatial Transformer. And separating November 2025 storm from other test samples shows that everywhere else other models start to perform better than Ridge-Schur, although the difference is not that high (Figure~\ref{fig:results-vm-regimes}).
+
+Because Ridge-Schur is linear, it scales without bounds into extreme peaks, hence it can predict the huge swings the field experiences (\texttt{ABK} and \texttt{LER} dropped to $-2\,370$ and $-1\,520$~nT). Neural models tend to underestimate peaks. Figure~\ref{fig:results-vm-waveforms} is a great example of such behavior: in the October 2026 storm the peak is small and there both Transformer architectures beat Ridge-Schur. In November 2025 the peak is two times larger and neural models start to underestimate it severely.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\textwidth]{images/fig_results_vm_regimes.pdf}
+    \caption{$\mathcal{M}_2$ global (a)~RMSE and (b)~MAE across the four test segments (mean $\pm$ std across three seeds for neural models).}
+    \label{fig:results-vm-regimes}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.9\textwidth]{images/fig_results_vm_waveforms.pdf}
+    \caption{Leave-one-out predictions of $\Delta X$ at Lerwick (\texttt{LER}, nearest neighbor 549~km, seed 42) during (a)~the 10--11~October~2026 storm and (b)~the 11--12~November~2025 G4 storm. Dashed purple lines mark distance-based baselines.}
+    \label{fig:results-vm-waveforms}
+\end{figure}
+
+\clearpage
+\subsection{Zero-Shot Reconstruction}
+\label{sec:vm-zeroshot}
+
+Ridge-Schur and Residual MLP cannot make zero-shot predictions, because they require a fixed set of stations. So zero-shot compares baseline IDW and Ordinary Kriging against the two Transformers (Table~\ref{tab:results-zeroshot}). Overall, both Transformers beat the baselines and the gap widens outside the November 2025 storm.
+
+\begin{table}[htbp]
+\centering
+\renewcommand{\arraystretch}{1.18}
+\setlength{\tabcolsep}{4pt}
+\caption{Zero-shot reconstruction on three unseen stations (RMSE in nT; mean $\pm$ std across three seeds for neural models). The last column excludes the four-day November~2025 G4 storm.}
+\label{tab:results-zeroshot}
+\scriptsize
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{BEL} & \textbf{LVV} & \textbf{MEA} & \textbf{All (30\,d)} & \textbf{All $R^2$} & \textbf{Excl.\ Nov.\ (26\,d)} \\
+\midrule
+IDW (magnetic) & 8.69 & 11.22 & 117.61 & 53.88 & 0.415 & 29.71 \\
+Ordinary Kriging & \textbf{7.30} & 17.11 & 107.62 & 49.99 & 0.496 & 34.47 \\
+Spatial Transformer (ZS) & $8.00 \pm 0.69$ & $\mathbf{10.74} \pm 0.32$ & $97.35 \pm 13.25$ & $44.79 \pm 5.91$ & $0.591 \pm 0.107$ & $\mathbf{19.42} \pm 1.76$ \\
+Spatio-Temporal Transformer (ZS) & $8.95 \pm 0.32$ & $11.23 \pm 0.06$ & $\mathbf{93.44} \pm 7.93$ & $\mathbf{43.10} \pm 3.52$ & $\mathbf{0.626} \pm 0.062$ & $20.12 \pm 0.31$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The biggest gap between neural models and baselines comes from station \texttt{MEA} (877 km from it's nearest neighbor), which is located in Canada, where stations are rather sparse. Although all models are not performing well in such sircumstances. \texttt{BEL} is the closest station to it's nearest neighbor, hence it has the smallest RMSE and, even more, Ordinary Kriging there beats both Transformers.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/fig_results_vm_zeroshot.pdf}
+    \caption{Zero-shot reconstruction of $\Delta X$ at unseen stations during the 21--23~October~2026 storm: (a)~mid-latitude \texttt{LVV} and (b)~Canadian auroral-edge \texttt{MEA}.}
+    \label{fig:results-vm-zeroshot}
+\end{figure}
+
+Overall, Spatial Transformer is the strongest model for global compression. For the virtual magnetometer, linear Ridge-Schur remains hard to beat on a fixed grid during extreme out-of-range storms, but the Transformer models match or surpass it under less severe conditions and clearly win under auroral occlusion ($\mathcal{M}_4$) and zero-shot predictions.
