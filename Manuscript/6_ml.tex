@@ -24,7 +24,7 @@ For both tasks we are able to use almost the same evaluation methodics. After a 
 \\
 \item \emph{Zero-Shot}: Additionaly, we train another model, excluding some of the stations from the training data. The model is then queried to predict the records of tnese stations, that model sees for the first time.
 \end{itemize}
-For the training stage we use mix of the first three and zero-shot.
+For the training stage we use mix of the first three and zero-shot. All neural models are trained across multiple random seeds and their performance is averaged to mitigate seed-induced variance from non-deterministic optimization~\cite{picard2021,liu2026}.
 
 
 \section{Architectures}
