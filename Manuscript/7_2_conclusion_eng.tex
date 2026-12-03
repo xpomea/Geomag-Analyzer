@@ -1,3 +1,9 @@
 \selectlanguage{english}
 \chapter*{Conclusions}
 \addcontentsline{toc}{chapter}{Conclusions}
+
+In this work we combined polarization and cross-spectral analisys with deep learning methods to analyze and model geomagnetic events that span 49 observatories across Europe and Canada. Developed an automated ETL pipeline that unifies data formats, deals with spikes, misses, hardware faults and flatlines.
+
+We developed an offline application for the Institute of Radio Astronomy of the National Academy of Sciences of Ukraine (IRA~NAS~Ukraine), that provides interactive map with polarization ellipses, Stokes analysis, spectrograms, Welch cross-speactra and cross-wavelet coherence. Using this tool we were analized the progression of October 2026 storms across Canada and Europe.
+
+We constructed multiple statistical models and neural architectures to tackle two machine learning tasks: global index compression and virtual magnetometer. As a result, we trained a Spatial Transformer model that was able to effectively compress global magnetization data into a small latent vector and succesfully restore it back. Also we determined, that on the data with big swings in magnetization (G4 storm or more) for non-zero-shot prediction statistic Ridge-Schur model performs remarkably well, while Transformers get an advantage for lesser storms and are able to make zero-shot predictions. Mitigating neural peak misses during extreme storms --- for instance, via hybrid linear--neural models or tail-weighted losses --- is a promising direction for future work.
