@@ -1,1 +1,28 @@
-\chapter{astro}
+\chapter{Geophysical Background}
+\label{ch:astro}
+
+\section{Quiet Geomagnetic Field}
+\label{sec:quiet-field}
+
+Magnetc field measured on Earth is almost entirely generated inside the planet's liquid core by geodynamo, external sources from ionosphere and magnetosphere add only a few percent~\cite{yamazaki2017}. In the linear approximation, this field behaves like a dipole, tilted by about 9 degrees relative to Earth's rotation axis. It is not exactly a dipole: the field has anomalies and changes gradually over the period of a century, but that has nothing to do with storms, just a regular variation.
+
+The magnetosphere is constantly bombared by a stream of charged particles coming from the sun -- a solar wind. This wind carries a weak interplanetary magnetic field and has a speed of 400~km/s~\cite{tsurutani2023}, which is supersonic. Normally Earth's magnetosphere deflects these particles~\cite{shue1997}.
+
+But the geomagnetic field is not still even on the days with calm cosmic weather: winds drive electric currents to the side of the Earth, where the sun is shining, and when the Planet rotates underneath it, all magnetic observatories experience daily variation~\cite{yamazaki2017}.
+
+
+\section{Solar Ejections and Geomagnetic Storms}
+\label{sec:storms}
+
+A geomagnetic storm is a global disturbance of Earth's magnetic field, that lasts fron a day to several days~\cite{gonzalez1994}. When does solar wind start causing disturbances and storms? When the magnetic field it carries points opposite to Earth's field, then the two fields can merge via magnetic reconnection~\cite{dungey1961}. In that case the magnetosphere lets throug some of the solar wind particles, which then get trapped and drift around Earth's equator, creating the ring current~\cite{daglis1999} and swinging the Earth's magnetic field.
+
+A typical storm has three phases: first, the shock wave hits the magnetosphere and compresses it, then it sturts pumping particles in and building up the ring current, and after the incoming field turns away, the ring current starts to gradually dissipate.
+
+Coronal mass ejections (CMEs) --- a large cloud of magnetized solar plasma, errupted from the Sun --- cause most strong geomagnetic storms~\cite{tsurutani2023,borovsky2006}. Milder ones are caused by streams from coronal holes on the Sun's surface, that can repeat with each full rotation of the Sun (27 days).
+
+
+\section{Geomagnetic Activity Indices}
+\label{sec:indices}
+
+There are two main indexes that describe the intensity of a geomagnetic event: $Dst$ and $Kp$, both are computed from a network of observatories. The hourly $Dst$ index is computed by for low-latitude stations, that measure and average the drop in horizontal components of the magnetic field. The more negative the number is, the stronger is considered the storm. It has a 1-minute analogue --- SYM-H, which does the same thing, but on a finer time resolution. Both react mainly to the ring current~\cite{nose2015}. $Kp$ is a three-hour index, which combines readings from 13 mid-latitude and sub-auroral stations, so it reacts stronger to auroral activity~\cite{matzka2021}. 
+
