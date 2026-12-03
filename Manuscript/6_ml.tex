@@ -1,0 +1,68 @@
+\chapter{Global Index Compression and Virtual Magnetometer}
+\label{ch:ml}
+
+
+\section{Two tasks}
+\label{sec:tasks}
+
+With machine learning we are pursuing two tasks:
+\begin{itemize}
+    \item Global state compression: constructing an encoder-decoder system, that compresses the information from all magnetometers into a few numbers, from whick it is then able to restore as much information as possible. These numbers form an index, that efficiently describe the data.
+    \item Virtual magnetometer: constructing a model capable of predicting readings from one (or multiple) magnetometers by getting as input readings only from other magnetometers. Possibly in a zero-shot format, where a magnetometer (represented by it's coordinates) that a model predicts is not even present in the training dataset.
+\end{itemize}
+
+
+\section{Evaluation}
+\label{sec:evaluation}
+
+For both tasks we are able to use almost the same evaluation methodics. After a model is trained on a dataset containing all the stations from training segments, it's performance is evaluated by masking out some of the stations on test dataset and using this model to predict masked data. We use four masking scenarios:
+\begin{itemize}
+\item $\mathcal{M}_1$ (\emph{leave-one-out}): masks one station, modeling a local fault;
+\item $\mathcal{M}_2$ (\emph{random dropout}): randomly masks $20\%$--$40\%$ of valid stations;
+\item $\mathcal{M}_3$ (\emph{regional blackout}): targets one stations and masks stations within $500$--$1\,000\text{ km}$ of a target, modeling regional blackouts or eclipses;
+\item $\mathcal{M}_4$ (\emph{auroral occlusion}): masks high-latitude sites ($|\phi_{m,i}| \ge 60^\circ$), to test model's capabilities in extrapolation from mid-latitude data; 
+\\
+\item \emph{Zero-Shot}: Additionaly, we train another model, excluding some of the stations from the training data. The model is then queried to predict the records of tnese stations, that model sees for the first time.
+\end{itemize}
+For the training stage we use mix of the first three and zero-shot.
+
+
+\section{Architectures}
+\label{sec:architectures}
+
+Three main archetypes of models that we use are Residual MLP, Spatial Transformer, 1D-CNN + Spatial Transformer.
+
+Residual MLP is the simplest model that stacks a couple of residual blocks together with some linear layers.
+
+Spatial Transformers use transformer encoders with each station's data being a token. In case of global compression task the decoder is a regular MLP. Virtual magnetometer uses Cross-Attention Decoder, for queried station to attend to observed stations.
+
+1D-CNN + Spatial Transformers have the same Spatial Transformer backbone, but we add a Temporal CNN frontend, that encodes some information about temporal dynamics of magnetisation.
+
+Below are shown the full schemes of all six (three archetypes for each problem) models (Figures~\ref{fig:arch-residual-mlp}--\ref{fig:arch-cnn-transformer}).
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/fig_arch_residual_mlp.pdf}
+    \caption{Residual MLP Architecture.}
+    \label{fig:arch-residual-mlp}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/fig_arch_spatial_transformer.pdf}
+    \caption{Spatial Transformer Architecture.}
+    \label{fig:arch-spatial-transformer}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/fig_arch_cnn_transformer.pdf}
+    \caption{1D-CNN + Spatial Transformer Architecture.}
+    \label{fig:arch-cnn-transformer}
+\end{figure}
+
+
+\section{Global Index Compression Results}
+
+
+\section{Virtual Magnetometer Results}
