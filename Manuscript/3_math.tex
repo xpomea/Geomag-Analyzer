@@ -107,16 +107,49 @@ where $B_\alpha^{-1}(a, b)$ is the $\alpha$-quantile of $\operatorname{Beta}(a, 
 \subsection{Welch Cross-Spectrum}
 \label{sec:cross-spec}
 
+Welch cross-spectrum is computed in the same way as in Section~\ref{sec:welch-mt}, but we average outer froducts of Fourier-transforms from two different signals:
+\begin{equation}
+\hat{\mathbf{S}}_{ij} = \frac{2\Delta t}{K N_{\mathcal{B}} \sum_{n=0}^{L-1} w_n^2}
+\sum_{q=1}^{K} \sum_{k \in \mathcal{B}} \mathbf{F}_{i,q}(f_k)\,\mathbf{F}_{j,q}^*(f_k),
+\label{eq:welch}
+\end{equation}
+
+From the cross-spectrum, we obtain the coherence and phase difference of two signals:
+\begin{equation}
+\gamma_{ij}^2 = \frac{|\hat{S}_{ij}|^2}{\hat{S}_{ii}\hat{S}_{jj}},
+\qquad
+\Delta\varphi_{ij} = \arg(\hat{S}_{ij}).
+\label{eq:welch-cross}
+\end{equation}
 
 
 \section{Wavelet and Cross-Wavelet Analysis}
 \label{sec:wavelet}
 
-\subsection{Continuous Morlet Wavelet}
-\label{sec:cwt}
-
 \subsection{Cross-Wavelet Coherence}
 \label{sec:xwt-wtc}
+
+Cross-Wavelet Coherence describes local similarities between two signals $x(t)$ and $y(t)$ across time $t$ and scale $s$. First, we transform each series with Continuous Wavelet Transform (CWT)~\cite{torrence1998}:
+$$
+W_t^x(s) = \int_{-\infty}^{\infty} x(\tau)\,\psi^*\!\left(\frac{\tau - t}{s}\right)\frac{d\tau}{\sqrt{s}},
+\qquad
+W_t^y(s) = \int_{-\infty}^{\infty} y(\tau)\,\psi^*\!\left(\frac{\tau - t}{s}\right)\frac{d\tau}{\sqrt{s}},
+$$
+Then, the Cross-Wavelet Coherence is defined as
+\begin{equation}
+W_t^{xy}(s) = W_t^x(s)\,\bigl(W_t^y(s)\bigr)^*.
+\label{eq:xwt}
+\end{equation}
+Its magnitude $|W_t^{xy}(s)|$ indicates areas of shared time--frequency power, and $\arg\bigl(W_t^{xy}(s)\bigr)$ gives the local phase difference~\cite{grinsted2004}.
+
+But the coherence itself depends highly on the amplitudes of signals at given time-scale point, so to address this we use wavelet coherence:
+\begin{equation}
+R_t^2(s) = \frac{\bigl|S\bigl\{s^{-1} W_t^{xy}(s)\bigr\}\bigr|^2}{S\bigl\{s^{-1} |W_t^x(s)|^2\bigr\}\,S\bigl\{s^{-1} |W_t^y(s)|^2\bigr\}},
+\qquad 0 \le R_t^2(s) \le 1.
+\label{eq:wtc}
+\end{equation}
+
+Statistical significance of $R_t^2(s)$ is assessed by Monte Carlo simulation against red-noise AR(1) surrogates~\cite{grinsted2004}.
 
 
 
@@ -126,11 +159,69 @@ where $B_\alpha^{-1}(a, b)$ is the $\alpha$-quantile of $\operatorname{Beta}(a, 
 \subsection{EM-PCA}
 \label{sec:empca}
 
-\subsection{Ridge}
+
+PCA is a basic algorhitm for compressing data with high amounts of components, but it does not work when there are missing values in the data. Hence, we use EM-PCA method, which restores principal basis $\mathbf{W}$ by iterating over observations with different observed stations $\mathcal{O}$:
+\begin{equation}
+\mathbf{z}_t = \bigl(\mathbf{W}_{\mathcal{O}}^\top \mathbf{W}_{\mathcal{O}} + \epsilon \mathbf{I}\bigr)^{-1}\mathbf{W}_{\mathcal{O}}^\top (\mathbf{x}_{t,\mathcal{O}} - \boldsymbol{\mu}_{\mathcal{O}}),
+\label{eq:empca}
+\end{equation}
+and the full network is reconstructed as $\hat{\mathbf{x}}_t = \boldsymbol{\mu} + \mathbf{W}\mathbf{z}_t$.
+
+
+\subsection{Ridge-Schur}
 \label{sec:ridge-schur}
+
+As with PCA, classic Ridge regression can't handle missing ubservations, so we use Ridge-Schur regression, which models a whole covariance matrix of all stations $\boldsymbol{\Sigma}$. Given observed $(\mathcal{O})$ and unobserved $(\mathcal{U})$ entries at time $t$, unobserved entries are predicted in the following way:
+\begin{equation}
+\hat{\mathbf{x}}_{t,\mathcal{U}} = \boldsymbol{\mu}_{\mathcal{U}} + \boldsymbol{\Sigma}_{\mathcal{U}\mathcal{O}}\bigl(\boldsymbol{\Sigma}_{\mathcal{O}\mathcal{O}} + \lambda \mathbf{I}\bigr)^{-1}(\mathbf{x}_{t,\mathcal{O}} - \boldsymbol{\mu}_{\mathcal{O}}),
+\label{eq:ridge-schur}
+\end{equation}
+where $\lambda > 0$ is a ridge regularization parameter.
+
 
 \subsection{IDW and Ordinary Kriging}
 \label{sec:geostats}
+
+Methods above cannot produce zero-shot predictions at any location. For this task we use two methods that output weighted average of observed stations:
+\begin{equation}
+\hat{\mathbf{x}}_{t,q} = \sum_{i \in \mathcal{O}_t} w_i\,\mathbf{x}_{t,i},
+\qquad
+\sum_{i \in \mathcal{O}_t} w_i = 1.
+\label{eq:spatial-interp}
+\end{equation}
+
+\begin{itemize}
+\item \emph{Inverse Distance Weighting (IDW)} uses inverse distance as weights:
+\begin{equation}
+w_i \propto \bigl(d(q,i) + d_0\bigr)^{-p}.
+\label{eq:idw}
+\end{equation}
+Here we can use either geographic or geomagnetic distance.
+
+\item \emph{Ordinary Kriging~\cite{cressie1993}} learns spatal correlations on the training data and the uses them to compute weights --- for each two stations covariance is modelled as smooth decaying function of their scaled geomagnetic distance (Mat\'ern-$3/2$ kernel):
+\begin{align}
+k(i, j) &= \sigma_s^2 (1 + \sqrt{3}\,r_{ij}) e^{-\sqrt{3}\,r_{ij}},
+\\
+r_{ij} &= \sqrt{\left(\frac{\Delta\phi_{m,ij}}{L_\phi}\right)^2 + \left(\frac{\cos\overline{\phi}_{m,ij}\,\Delta\lambda_{m,ij}}{L_\lambda}\right)^2}.
+\end{align}
+
+Then the system
+\begin{equation}
+\begin{pmatrix}
+\mathbf{K}_{\mathcal{O}\mathcal{O}} + \sigma_n^2 \mathbf{I} & \mathbf{1} \\
+\mathbf{1}^\top & 0
+\end{pmatrix}
+\begin{pmatrix}
+\mathbf{w} \\ \mu
+\end{pmatrix}
+=
+\begin{pmatrix}
+\mathbf{k}_{\mathcal{O}q} \\ 1
+\end{pmatrix},
+\label{eq:kriging}
+\end{equation}
+gives the averaging weights, that minimize expected squared error.
+\end{itemize}
 
 
 
