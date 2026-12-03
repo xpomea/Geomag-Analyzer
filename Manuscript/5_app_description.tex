@@ -1,1 +1,150 @@
-\chapter{Geomagnetic Analysis App}
+\chapter{Geomagnetic Analysis Application}
+\label{ch:app}
+
+\section{Design and Architecture}
+\label{sec:app-arch}
+
+To inspect the magnetometer records and space weather streams interactively, we developed a standalone research application called \emph{GeoMag Analyzer}. Its main goal is to bring together geomagnetic field variations, solar wind conditions, auroral indices, and cosmic ray measurements in one synchronized workspace, focusing on ultra-low-frequency pulsations in the Pc5 ($150$--$600\text{ s}$) and Pc6 ($600$--$1\,800\text{ s}$) bands.
+
+The application is designed to run completely offline on standard Windows machines without administrator privileges or an internet connection. It splits cleanly into two parts:
+\begin{itemize}
+    \item a local Python backend built on FastAPI, NumPy, and SciPy, which handles data loading, quality checks, spectral and polarization calculations, and background jobs;
+    \item a browser-based interface written in React and TypeScript, which opens either inside a lightweight desktop window (\texttt{pywebview}) or directly in the system web browser.
+\end{itemize}
+
+The four October~2026 storm intervals come preloaded in a normalized binary format (Apache Parquet files paired with a small SQLite catalog) produced by the automated preprocessing described in Chapter~\ref{ch:data}. Storing the cleaned records in binary form keeps startup fast and lets the backend read an entire multi-day storm across all 49~stations in a fraction of a second. Users are not locked to the built-in storms: the interface also includes an offline import dialog where local INTERMAGNET daily files---and optional OMNI, SOLAR-1, or OULU streams---can be parsed, cleaned, and added as custom episodes.
+
+Responsive tasks such as plotting, sliding-window polarization, and pairwise Welch cross-spectra are computed on demand. Heavier calculations, mainly cross-wavelet coherence with hundreds of Monte Carlo surrogates, run in background worker processes with live progress updates and cancellation support. Completed spectral and wavelet results are cached to disk so revisiting a station or pair opens immediately.
+
+\section{Interface and Analysis Workflow}
+\label{sec:app-ui}
+
+Figure~\ref{fig:app-ui-overview} shows the main workspace during the peak of the 9--11~October~2026 storm. The screen is organized around a single shared UTC timeline: moving the time slider or zooming into any chart updates the cursor and visible window across all panels at once.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/5_app_description/fig_ui_overview.png}
+    \caption{Main workspace of GeoMag Analyzer during the 9--11~October~2026 storm: control sidebar on the left, shared UTC time bar at the top, interactive station map in the upper center, synchronized chart panel below, and analysis tabs along the right edge.}
+    \label{fig:app-ui-overview}
+\end{figure}
+
+The workspace consists of four main areas:
+\begin{itemize}
+    \item \emph{Control sidebar (left):} selects the storm episode, primary and secondary stations, frequency band (Pc5 or Pc6), coordinate frame (geographic or rotated to local magnetic north), significance level (90\%, 95\%, or 99\%), solar wind time shift from the L1 point to Earth, and spectral estimation method (Welch, multitaper, or bandpass filtering with analytic envelopes). Changing the significance level updates all thresholds and masks immediately without recomputing spectra. Stations that lack an absolute baseline (\texttt{GCK} and \texttt{NCK}) are flagged automatically so their horizontal axes are not rotated by mistake.
+    \item \emph{Offline station map (upper center):} displays all 49~magnetometers and the Oulu neutron monitor in a conic Lambert projection that avoids the severe polar stretching of standard web maps. At the selected UTC cursor, each station with statistically significant polarization is drawn as an oriented ellipse colored by its sense of rotation (blue for counter-clockwise, red for clockwise, purple for near-linear), scaled by wave power. The map also overlays the day--night terminator, the local magnetic noon meridian ($\mathrm{MLT} = 12$), and optional coherence arcs between stations.
+    \item \emph{Analysis tabs (lower center and right rail):} four tabs cover a single station (\emph{Space Weather}, \emph{Magnetogram}, \emph{Stokes 2D/3D}, and \emph{Spectrogram}), while two tabs cover station pairs and chains (\emph{Cross-Welch} with a meridional latitude profile, and \emph{XWT / WTC} for wavelet coherence).
+    \item \emph{Export tools:} the top bar switches between a dark screen palette and a light print palette, and every map or chart can be exported directly as vector \texttt{SVG}, 300~DPI \texttt{PNG}, or \texttt{CSV} with run parameters recorded in the header.
+\end{itemize}
+
+All analytical plots in the remainder of this chapter were exported straight from the application in its light print theme.
+
+\section{Application Results: The 9--11 October 2026 Storm}
+\label{sec:app-results}
+
+The built-in dataset contains four geomagnetic storms from October~2026: three moderate events driven by fast solar wind streams from coronal holes (4--5, 21--23, and 30--31~October) and one strong storm on 9--11~October triggered by a coronal mass ejection with an interplanetary shock. Because the 9--11~October storm produced the clearest signatures across every data stream---and has full official OMNI auroral indices---we use it below to illustrate what each module of the application reveals.
+
+\subsection{Solar Wind Trigger, Substorm, and Sudden Impulse}
+\label{sec:app-sw-si}
+
+Figure~\ref{fig:app-space-weather} shows the \emph{Space Weather} view for 9--11~October with automatic time shifting from L1 to Earth based on the measured solar wind speed (an average delay of about 51~minutes). Conditions stay quiet through 9~October and the morning of 10~October. On the afternoon of 10~October, the shock front arrives abruptly: the interplanetary magnetic field jumps to roughly $46\text{ nT}$, while its north--south component swings sharply from $+34\text{ nT}$ down to $-29\text{ nT}$. At the same time, wind speed rises from about $400\text{ km/s}$ to nearly $890\text{ km/s}$ and dynamic pressure spikes above $40\text{ nPa}$; the brief gaps right behind the shock come from dropping plasma records flagged as unreliable by the instrument.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\textwidth]{images/5_app_description/fig_space_weather_i2.png}
+    \caption{Space weather overview of the 9--11~October~2026 storm exported from the application (SOLAR-1 shifted to Earth using solar wind speed). Top: interplanetary magnetic field magnitude and $B_z$. Middle: solar wind speed and dynamic pressure. Bottom: official OMNI auroral indices ($AE$, $AU$, $AL$) overlaid with 1-minute Oulu neutron monitor variations.}
+    \label{fig:app-space-weather}
+\end{figure}
+
+Once $B_z$ turns strongly southward, the bottom panel shows a major auroral substorm peaking around 18:00~UTC on 10~October, with official $AE$ reaching $3\,169\text{ nT}$ ($AL$ dropping to $-3\,044\text{ nT}$). In the same panel, the 1-minute Oulu neutron count drifts slightly downward after the shock (the Forbush decrease), though at 1-minute resolution the roughly $2\%$ drop is partly masked by short-term counting noise.
+
+Zooming the \emph{Magnetogram} tab into a 6-hour window around 15:15~UTC on 10~October captures the sudden impulse as the shock compresses the magnetosphere (Figure~\ref{fig:app-si}). The step appears at the same time on both continents, yet its size grows dramatically with latitude: at mid-latitude Lviv (\texttt{LVV}), the northward component jumps by about $60\text{ nT}$, whereas at high-latitude Iqaluit (\texttt{IQA}) in Canada the initial jump exceeds $500\text{ nT}$, followed two hours later by a $-700\text{ nT}$ substorm bay.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_si_lvv.png}\\[-2pt]
+    {\small (a) Lviv (\texttt{LVV}, mid-latitude Europe)}\\[8pt]
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_si_iqa.png}\\[-2pt]
+    {\small (b) Iqaluit (\texttt{IQA}, high-latitude Canada)}\\[4pt]
+    \caption{Raw 1-minute magnetic variations across a 6-hour window (12:15--18:15~UTC on 10~October~2026) showing the sudden impulse near 15:15~UTC and the subsequent substorm at (a)~Lviv and (b)~Iqaluit.}
+    \label{fig:app-si}
+\end{figure}
+
+\subsection{Broadband Pulsation Surge and Latitudinal Profile}
+\label{sec:app-spec-flr}
+
+Switching to the \emph{Spectrogram} and filtered \emph{Magnetogram} tabs shows how the storm drives ULF pulsations. Figure~\ref{fig:app-lyc-burst} illustrates both views at Lycksele (\texttt{LYC}, northern Sweden), one of the most active observatories during this event. Before the shock on 10~October, spectral power remains low across the entire frequency range. Right after 15:00~UTC, power jumps sharply across both Pc6 and Pc5 and remains elevated well into 11~October. Notably, the spectrogram shows a smooth broadband surge that grows monotonically stronger toward lower frequencies, with no persistent narrow horizontal spectral line that would indicate a single clean resonant tone.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_spectrogram_lyc.png}\\[-2pt]
+    {\small (a) Dynamic Welch spectrogram (horizontal power, logarithmic scale)}\\[8pt]
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_magnetogram_lyc_pc5.png}\\[-2pt]
+    {\small (b) Pc5 bandpass-filtered variations and analytic envelopes (gray bands mark trimmed edges)}\\[4pt]
+    \caption{Pc5/Pc6 pulsation activity at Lycksele (\texttt{LYC}) during 9--11~October~2026: (a)~broadband spectral surge across the Pc5 and Pc6 bands, and (b)~irregular wave packets extracted with a zero-phase Butterworth filter and Hilbert envelopes.}
+    \label{fig:app-lyc-burst}
+\end{figure}
+
+The filtered Pc5 waveform in Figure~\ref{fig:app-lyc-burst}(b), obtained with a zero-phase Butterworth filter and Hilbert envelopes, confirms this picture in the time domain. Rather than forming a steady sinusoidal train, the storm-time pulsations appear as irregular, impulsive wave packets reaching over $200\text{ nT}$ during the main phase. The gray bands at both ends indicate the 3-hour boundary regions trimmed automatically to avoid filter edge artifacts.
+
+To see how pulsation strength varies with latitude during the main phase, we examine the \emph{Meridional FLR Profile} in the \emph{Cross-Welch} tab along the north--south European chain from Svalbard (\texttt{HRN}) down to Greece (\texttt{PEG}). As shown in Figure~\ref{fig:app-flr}, Pc5 amplitude in the window centered at 18:00~UTC on 10~October climbs steeply from southern and central Europe (\texttt{PEG}, \texttt{LVV}, \texttt{BEL}) to a clear maximum at \texttt{LYC} ($64.6^\circ\text{N}$ geographic, right in the $55^\circ$--$65^\circ$ geomagnetic latitude belt), and drops back down further north at \texttt{HRN} ($77.0^\circ\text{N}$).
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_flr_profile_lyc.png}
+    \caption{Meridional Pc5 amplitude and cumulative phase profile from Svalbard (\texttt{HRN}) to Greece (\texttt{PEG}) during the main phase (18:00~UTC on 10~October~2026), peaking sharply at Lycksele (\texttt{LYC}).}
+    \label{fig:app-flr}
+\end{figure}
+
+\subsection{Polarization Structure Across Latitudes}
+\label{sec:app-polarization}
+
+The network map and the \emph{Stokes 2D/3D} tab let us inspect not only how strong the oscillations are, but also how the horizontal field vector rotates. Figure~\ref{fig:app-map-pol} shows the 49-station polarization map for the Pc6 band over a 24-hour window covering the storm peak (centered at 18:00~UTC on 10~October). Across Europe, statistically significant stations are overwhelmingly counter-clockwise (blue, left-handed), with only isolated exceptions in the far north. Across high-latitude Canada, by contrast, clockwise (red) and near-linear (purple) ellipses appear widely. The overlaid magnetic noon meridian ($\mathrm{MLT} = 12$) and day--night terminator make the local-time context clear: at 18:00~UTC, Canada sits near local magnetic noon while Europe is already in the evening sector.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.96\textwidth]{images/5_app_description/fig_map_polarization_pc6.png}
+    \caption{Network polarization map for the Pc6 band over a 24-hour window centered at 18:00~UTC on 10~October~2026. Blue ellipses indicate counter-clockwise (left-handed) rotation, red ellipses clockwise rotation, purple near-linear polarization, and gray dots statistically insignificant stations. Dashed purple circles mark the default European meridional chain.}
+    \label{fig:app-map-pol}
+\end{figure}
+
+Figure~\ref{fig:app-stokes} compares the time evolution of Pc5 Stokes parameters at two contrasting stations: mid-latitude Belsk (\texttt{BEL}) and polar Hornsund (\texttt{HRN}). At \texttt{BEL}, horizontal wave power rises by roughly two orders of magnitude between the quiet pre-storm level and the main phase (about a tenfold jump in amplitude), while the signed ellipticity stays negative (left-handed) through most of the interval. Whenever the degree of polarization falls below the 95\% critical threshold---such as during quiet spells on 9~October---the application automatically shades those intervals in gray and hides the unreliable angles. At polar \texttt{HRN}, wave power is already high before the storm, statistically insignificant intervals occur much more often, and the ellipticity switches repeatedly between positive and negative values, illustrating the mixed polarization typical of high latitudes.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.96\textwidth]{images/5_app_description/fig_stokes_bel.png}\\[-2pt]
+    {\small (a) Belsk (\texttt{BEL}, mid-latitude Europe)}\\[8pt]
+    \includegraphics[width=0.96\textwidth]{images/5_app_description/fig_stokes_hrn.png}\\[-2pt]
+    {\small (b) Hornsund (\texttt{HRN}, polar Svalbard)}\\[4pt]
+    \caption{Dynamic Pc5 Stokes parameters over 9--11~October~2026 (Welch estimator, 6-hour sliding window) at (a)~\texttt{BEL} and (b)~\texttt{HRN}. Top panels show log horizontal power and degree of polarization against the dashed 95\% threshold; middle and bottom panels show azimuth, ellipticity angle, signed ellipticity, and horizontal coherence, with insignificant intervals masked in gray.}
+    \label{fig:app-stokes}
+\end{figure}
+
+\clearpage
+\subsection{Inter-Station Coherence: Regional vs. Transatlantic Pairs}
+\label{sec:app-coherence}
+
+Finally, the two pair-analysis tabs test how tightly pulsations stay synchronized across distance. We compare a regional European pair---Belsk and Lviv (\texttt{BEL}--\texttt{LVV}, separated by about $340\text{ km}$)---against a transatlantic pair at similar high latitudes---Abisko in Sweden and Fort Churchill in Canada (\texttt{ABK}--\texttt{FCC}).
+
+Figure~\ref{fig:app-welch-pairs} displays the sliding-window Welch cross-spectrum for the northward component in the Pc5 band. Once the storm arrives on 10~October, coherence between \texttt{BEL} and \texttt{LVV} climbs above $0.9$ and remains high throughout the following day, while their phase difference stays tightly locked near $0^\circ$. Between \texttt{ABK} and \texttt{FCC}, coherence hovers near the significance floor across the entire three-day interval, and the few points that pass the threshold scatter erratically in phase.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_welch_bel_lvv.png}\\[-2pt]
+    {\small (a) Regional pair \texttt{BEL}--\texttt{LVV} ($\approx 340\text{ km}$)}\\[8pt]
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_welch_abk_fcc.png}\\[-2pt]
+    {\small (b) Transatlantic pair \texttt{ABK}--\texttt{FCC}}\\[4pt]
+    \caption{Sliding-window Welch cross-spectral coherence (top) and significant phase difference together with azimuthal wavenumber (bottom) for the $X$ component in the Pc5 band during 9--11~October~2026: (a)~regional pair \texttt{BEL}--\texttt{LVV} and (b)~transatlantic pair \texttt{ABK}--\texttt{FCC}.}
+    \label{fig:app-welch-pairs}
+\end{figure}
+
+Cross-wavelet coherence (\emph{XWT / WTC}) with 300 red-noise Monte Carlo surrogates resolves this contrast across both time and period from $120\text{ s}$ to $3\,600\text{ s}$ (Figure~\ref{fig:app-wtc-pairs}). For \texttt{BEL}--\texttt{LVV}, nearly the entire active storm period from midday on 10~October through 11~October forms one continuous region above the 95\% significance contour across both Pc5 and Pc6, filled with horizontal arrows pointing right (in-phase oscillations). For \texttt{ABK}--\texttt{FCC}, only small isolated patches cross the 95\% level with inconsistent arrow directions, confirming that pulsation waveforms remain coherent over regional scales but decorrelate across continents even during an intense global storm.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_wtc_bel_lvv.png}\\[-2pt]
+    {\small (a) Regional pair \texttt{BEL}--\texttt{LVV}}\\[8pt]
+    \includegraphics[width=0.98\textwidth]{images/5_app_description/fig_wtc_abk_fcc.png}\\[-2pt]
+    {\small (b) Transatlantic pair \texttt{ABK}--\texttt{FCC}}\\[4pt]
+    \caption{Wavelet coherence ($R^2$) of the $X$ component during 9--11~October~2026 with 95\% red-noise Monte Carlo significance contours (black outlines) and phase arrows (pointing right for in-phase oscillations): (a)~\texttt{BEL}--\texttt{LVV} and (b)~\texttt{ABK}--\texttt{FCC}.}
+    \label{fig:app-wtc-pairs}
+\end{figure}
